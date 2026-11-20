@@ -17,6 +17,7 @@ package software.amazon.kinesis.coordinator;
 
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -123,6 +124,7 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Matchers.any;
+import static org.mockito.Matchers.anyInt;
 import static org.mockito.Matchers.anyLong;
 import static org.mockito.Matchers.anyString;
 import static org.mockito.Matchers.eq;
@@ -219,7 +221,7 @@ public class SchedulerTest {
     private Map<StreamIdentifier, ShardDetector> shardDetectorMap;
 
     @Before
-    public void setup() {
+    public void setup() throws Exception {
         shardSyncTaskManagerMap = new HashMap<>();
         shardDetectorMap = new HashMap<>();
         shardRecordProcessorFactory = new TestShardRecordProcessorFactory();
@@ -267,6 +269,11 @@ public class SchedulerTest {
         when(leaseCoordinator.getConsumerId()).thenReturn(CONSUMER_ID);
         when(dynamoDBLeaseRefresher.waitUntilLeaseOwnerToLeaseKeyIndexExists(anyLong(), anyLong()))
                 .thenReturn(true);
+        // The Scheduler reads the lease table through LeaseTableSnapshotProvider, which uses the parallel scan. Serve
+        // it from the listLeases() stubs the tests set up.
+        when(dynamoDBLeaseRefresher.listLeasesParallely(any(), anyInt()))
+                .thenAnswer(invocation -> new AbstractMap.SimpleEntry<>(
+                        dynamoDBLeaseRefresher.listLeases(), Collections.<String>emptyList()));
         when(retrievalFactory.createGetRecordsCache(
                         any(ShardInfo.class), any(StreamConfig.class), any(MetricsFactory.class), anyString()))
                 .thenReturn(recordsPublisher);

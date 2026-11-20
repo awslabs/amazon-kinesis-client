@@ -50,6 +50,7 @@ import software.amazon.kinesis.leases.LeaseCoordinator;
 import software.amazon.kinesis.leases.LeaseManagementConfig;
 import software.amazon.kinesis.leases.LeaseManagementFactory;
 import software.amazon.kinesis.leases.LeaseSerializer;
+import software.amazon.kinesis.leases.LeaseTableSnapshotProvider;
 import software.amazon.kinesis.leases.ShardDetector;
 import software.amazon.kinesis.leases.ShardInfo;
 import software.amazon.kinesis.leases.ShardSyncTaskManager;
@@ -308,6 +309,17 @@ public class DynamoDBLeaseManagementFactory implements LeaseManagementFactory {
             StreamConfig streamConfig,
             DeletedStreamListProvider deletedStreamListProvider,
             StreamInfoManager streamInfoManager) {
+        return createShardSyncTaskManager(
+                metricsFactory, streamConfig, deletedStreamListProvider, streamInfoManager, null);
+    }
+
+    @Override
+    public ShardSyncTaskManager createShardSyncTaskManager(
+            MetricsFactory metricsFactory,
+            StreamConfig streamConfig,
+            DeletedStreamListProvider deletedStreamListProvider,
+            StreamInfoManager streamInfoManager,
+            LeaseTableSnapshotProvider leaseTableSnapshotProvider) {
         return new ShardSyncTaskManager(
                 this.createShardDetector(streamConfig),
                 this.createLeaseRefresher(),
@@ -320,7 +332,8 @@ public class DynamoDBLeaseManagementFactory implements LeaseManagementFactory {
                         isMultiStreamMode,
                         streamConfig.streamIdentifier().toString(),
                         deletedStreamListProvider,
-                        streamInfoManager),
+                        streamInfoManager,
+                        leaseTableSnapshotProvider),
                 metricsFactory);
     }
 

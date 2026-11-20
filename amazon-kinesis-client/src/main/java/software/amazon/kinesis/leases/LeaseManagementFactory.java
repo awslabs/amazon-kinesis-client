@@ -83,6 +83,20 @@ public interface LeaseManagementFactory {
         throw new UnsupportedOperationException("createShardSyncTaskManager method not implemented");
     }
 
+    /**
+     * Same as {@link #createShardSyncTaskManager(MetricsFactory, StreamConfig, DeletedStreamListProvider,
+     * StreamInfoManager)}, with the shard syncer reading the current leases from a shared lease table snapshot. The
+     * default ignores the snapshot, so factories that don't override this behave as before.
+     */
+    default ShardSyncTaskManager createShardSyncTaskManager(
+            MetricsFactory metricsFactory,
+            StreamConfig streamConfig,
+            DeletedStreamListProvider deletedStreamListProvider,
+            StreamInfoManager streamInfoManager,
+            LeaseTableSnapshotProvider leaseTableSnapshotProvider) {
+        return createShardSyncTaskManager(metricsFactory, streamConfig, deletedStreamListProvider, streamInfoManager);
+    }
+
     DynamoDBLeaseRefresher createLeaseRefresher();
 
     /**

@@ -51,6 +51,7 @@ import software.amazon.kinesis.common.StreamConfig;
 import software.amazon.kinesis.common.StreamIdentifier;
 import software.amazon.kinesis.leases.Lease;
 import software.amazon.kinesis.leases.LeaseRefresher;
+import software.amazon.kinesis.leases.LeaseTableSnapshotProvider;
 import software.amazon.kinesis.leases.MultiStreamLease;
 import software.amazon.kinesis.leases.ShardDetector;
 import software.amazon.kinesis.leases.ShardSyncTaskManager;
@@ -102,6 +103,8 @@ class PeriodicShardSyncManager {
     @Getter(AccessLevel.NONE)
     private final AtomicBoolean leaderSynced;
 
+    private final LeaseTableSnapshotProvider leaseTableSnapshotProvider;
+
     private boolean isRunning;
 
     PeriodicShardSyncManager(
@@ -141,7 +144,40 @@ class PeriodicShardSyncManager {
             long leasesRecoveryAuditorExecutionFrequencyMillis,
             int leasesRecoveryAuditorInconsistencyConfidenceThreshold,
             AtomicBoolean leaderSynced) {
+        this(
+                workerId,
+                leaseRefresher,
+                currentStreamConfigMap,
+                shardSyncTaskManagerProvider,
+                streamToShardSyncTaskManagerMap,
+                shardSyncThreadPool,
+                isMultiStreamingMode,
+                metricsFactory,
+                leasesRecoveryAuditorExecutionFrequencyMillis,
+                leasesRecoveryAuditorInconsistencyConfidenceThreshold,
+                leaderSynced,
+                null);
+    }
+
+    /**
+     * @param leaseTableSnapshotProvider shared lease table snapshot to read the leases from, or null to scan the lease
+     *     table on every run
+     */
+    PeriodicShardSyncManager(
+            String workerId,
+            LeaseRefresher leaseRefresher,
+            Map<StreamIdentifier, StreamConfig> currentStreamConfigMap,
+            Function<StreamConfig, ShardSyncTaskManager> shardSyncTaskManagerProvider,
+            Map<StreamConfig, ShardSyncTaskManager> streamToShardSyncTaskManagerMap,
+            ScheduledExecutorService shardSyncThreadPool,
+            boolean isMultiStreamingMode,
+            MetricsFactory metricsFactory,
+            long leasesRecoveryAuditorExecutionFrequencyMillis,
+            int leasesRecoveryAuditorInconsistencyConfidenceThreshold,
+            AtomicBoolean leaderSynced,
+            LeaseTableSnapshotProvider leaseTableSnapshotProvider) {
         Validate.notBlank(workerId, "WorkerID is required to initialize PeriodicShardSyncManager.");
+        this.leaseTableSnapshotProvider = leaseTableSnapshotProvider;
         this.workerId = workerId;
         this.leaseRefresher = leaseRefresher;
         this.currentStreamConfigMap = currentStreamConfigMap;
@@ -316,7 +352,9 @@ class PeriodicShardSyncManager {
     private Map<StreamIdentifier, List<Lease>> getStreamToLeasesMap(
             final Set<StreamIdentifier> streamIdentifiersToFilter)
             throws DependencyException, ProvisionedThroughputException, InvalidStateException {
-        final List<Lease> leases = leaseRefresher.listLeases();
+        final List<Lease> leases = leaseTableSnapshotProvider != null
+                ? leaseTableSnapshotProvider.getLeases()
+                : leaseRefresher.listLeases();
         if (!isMultiStreamingMode) {
             Validate.isTrue(streamIdentifiersToFilter.size() == 1);
             return Collections.singletonMap(streamIdentifiersToFilter.iterator().next(), leases);

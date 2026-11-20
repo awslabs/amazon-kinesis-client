@@ -81,6 +81,7 @@ import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Matchers.any;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -434,6 +435,27 @@ public class HierarchicalShardSyncerTest {
         setupMultiStream();
         testLeaseCreation(
                 SHARD_GRAPH_A, false, toMultiStreamLeases("shardId-4", "shardId-8", "shardId-9", "shardId-10"));
+    }
+
+    /**
+     * With a lease table snapshot, the syncer reads the stream's leases from the snapshot and doesn't scan the lease
+     * table itself.
+     */
+    @Test
+    public void testCheckAndCreateLeases_multiStream_readsLeasesFromSnapshot() throws Exception {
+        final LeaseTableSnapshotProvider snapshot = mock(LeaseTableSnapshotProvider.class);
+        final StreamIdentifier streamIdentifier = StreamIdentifier.multiStreamInstance(STREAM_IDENTIFIER);
+        when(snapshot.getLeases(streamIdentifier)).thenReturn(Collections.emptyList());
+        hierarchicalShardSyncer = new HierarchicalShardSyncer(true, STREAM_IDENTIFIER, null, null, snapshot);
+        when(shardDetector.streamIdentifier()).thenReturn(streamIdentifier);
+        when(dynamoDBLeaseRefresher.createLeaseIfNotExists(any(Lease.class))).thenReturn(true);
+
+        hierarchicalShardSyncer.checkAndCreateLeaseForNewShards(
+                shardDetector, dynamoDBLeaseRefresher, INITIAL_POSITION_LATEST, SHARD_GRAPH_A, false, SCOPE, false);
+
+        verify(snapshot).getLeases(streamIdentifier);
+        verify(dynamoDBLeaseRefresher, never()).listLeasesForStream(any(StreamIdentifier.class));
+        verify(dynamoDBLeaseRefresher, never()).listLeases();
     }
 
     /**

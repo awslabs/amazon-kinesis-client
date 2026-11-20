@@ -45,6 +45,7 @@ import software.amazon.kinesis.common.StreamConfig;
 import software.amazon.kinesis.common.StreamIdentifier;
 import software.amazon.kinesis.leases.Lease;
 import software.amazon.kinesis.leases.LeaseRefresher;
+import software.amazon.kinesis.leases.LeaseTableSnapshotProvider;
 import software.amazon.kinesis.leases.MultiStreamLease;
 import software.amazon.kinesis.leases.ShardDetector;
 import software.amazon.kinesis.leases.ShardSyncTaskManager;
@@ -54,6 +55,8 @@ import software.amazon.kinesis.retrieval.kpl.ExtendedSequenceNumber;
 import static org.mockito.Matchers.any;
 import static org.mockito.Matchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static software.amazon.kinesis.common.HashKeyRangeForLease.deserialize;
 import static software.amazon.kinesis.coordinator.PeriodicShardSyncManager.MAX_HASH_KEY;
@@ -909,6 +912,47 @@ public class PeriodicShardSyncManagerTest {
         Assert.assertTrue(
                 "hashRangeHoleTrackerMap should be empty when all streams are deleted",
                 manager.getHashRangeHoleTrackerMap().isEmpty());
+    }
+
+    /** With a lease table snapshot, the audit reads the leases from the snapshot instead of scanning the table. */
+    @Test
+    public void testRunShardSync_readsLeasesFromSnapshot() throws Exception {
+        final StreamIdentifier stream1 = StreamIdentifier.multiStreamInstance("123456789012:stream1:1");
+        final Map<StreamIdentifier, StreamConfig> realStreamConfigMap = new HashMap<>();
+        realStreamConfigMap.put(stream1, new StreamConfig(stream1, null));
+
+        final ScheduledExecutorService localMockExecutor = mock(ScheduledExecutorService.class);
+        final Runnable[] capturedRunnable = new Runnable[1];
+        when(localMockExecutor.scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(), any(TimeUnit.class)))
+                .thenAnswer(invocation -> {
+                    capturedRunnable[0] = invocation.getArgument(0);
+                    return mock(ScheduledFuture.class);
+                });
+        final LeaseTableSnapshotProvider snapshot = mock(LeaseTableSnapshotProvider.class);
+        when(snapshot.getLeases()).thenReturn(createMultiStreamLeasesWithHole(stream1));
+
+        final PeriodicShardSyncManager manager = new PeriodicShardSyncManager(
+                "worker",
+                leaseRefresher,
+                realStreamConfigMap,
+                shardSyncTaskManagerProvider,
+                new HashMap<>(),
+                localMockExecutor,
+                true,
+                new NullMetricsFactory(),
+                60000L,
+                3,
+                new AtomicBoolean(true),
+                snapshot);
+        final LeaderDecider localLeaderDecider = mock(LeaderDecider.class);
+        when(localLeaderDecider.isLeader(any())).thenReturn(true);
+        manager.start(localLeaderDecider);
+
+        capturedRunnable[0].run();
+
+        verify(snapshot).getLeases();
+        verify(leaseRefresher, never()).listLeases();
+        Assert.assertTrue(manager.getHashRangeHoleTrackerMap().containsKey(stream1));
     }
 
     /**
