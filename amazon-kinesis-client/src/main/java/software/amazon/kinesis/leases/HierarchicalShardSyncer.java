@@ -700,11 +700,29 @@ public class HierarchicalShardSyncer {
 
     public Lease createLeaseForChildShard(final ChildShard childShard, final StreamIdentifier streamIdentifier)
             throws InvalidStateException {
+        return createLeaseForChildShard(childShard, streamIdentifier, null);
+    }
+
+    /**
+     * Same as {@link #createLeaseForChildShard(ChildShard, StreamIdentifier)}, with the lease owned by
+     * {@code leaseOwner}.
+     *
+     * @param leaseOwner worker to own the new lease, or null to leave it unassigned
+     */
+    public Lease createLeaseForChildShard(
+            final ChildShard childShard, final StreamIdentifier streamIdentifier, final String leaseOwner)
+            throws InvalidStateException {
         final MultiStreamArgs multiStreamArgs = new MultiStreamArgs(isMultiStreamMode, streamIdentifier);
 
-        return multiStreamArgs.isMultiStreamMode()
+        final Lease lease = multiStreamArgs.isMultiStreamMode()
                 ? newKCLMultiStreamLeaseForChildShard(childShard, streamIdentifier)
                 : newKCLLeaseForChildShard(childShard);
+        if (leaseOwner != null) {
+            lease.leaseOwner(leaseOwner);
+            // The lease renewer only accepts leases with lastCounterIncrementNanos set.
+            lease.lastCounterIncrementNanos(System.nanoTime());
+        }
+        return lease;
     }
 
     /**

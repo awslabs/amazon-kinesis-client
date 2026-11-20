@@ -433,6 +433,14 @@ public class DynamoDBLeaseRenewer implements LeaseRenewer {
      * {@inheritDoc}
      */
     @Override
+    public int getCurrentLeaseCount() {
+        return ownedLeases.size();
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
     public void addLeasesToRenew(Collection<Lease> newLeases) {
         verifyNotNull(newLeases, "newLeases cannot be null");
 

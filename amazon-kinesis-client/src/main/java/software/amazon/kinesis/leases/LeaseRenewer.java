@@ -98,4 +98,12 @@ public interface LeaseRenewer {
      */
     boolean updateLease(Lease lease, UUID concurrencyToken, String operation, String singleStreamShardId)
             throws DependencyException, InvalidStateException, ProvisionedThroughputException;
+
+    /**
+     * @return the number of leases this worker currently holds. Unlike {@link #getCurrentlyHeldLeases()}, this doesn't
+     *     copy the leases.
+     */
+    default int getCurrentLeaseCount() {
+        return getCurrentlyHeldLeases().size();
+    }
 }

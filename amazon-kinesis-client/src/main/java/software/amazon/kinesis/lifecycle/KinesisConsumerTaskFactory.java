@@ -41,7 +41,8 @@ public class KinesisConsumerTaskFactory implements ConsumerTaskFactory {
                 argument.metricsFactory(),
                 input == null ? null : input.childShards(),
                 argument.streamIdentifier(),
-                argument.leaseCleanupManager());
+                argument.leaseCleanupManager(),
+                argument.maxLeasesForWorker());
     }
 
     @Override

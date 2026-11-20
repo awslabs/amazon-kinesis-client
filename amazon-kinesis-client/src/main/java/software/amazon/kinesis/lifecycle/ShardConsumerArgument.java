@@ -95,6 +95,12 @@ public class ShardConsumerArgument {
      */
     private String consumerId;
 
+    /**
+     * Most leases this worker may hold ({@code LeaseManagementConfig#maxLeasesForWorker}). Used at shard end to decide
+     * whether this worker can take the child shards' leases.
+     */
+    private int maxLeasesForWorker = Integer.MAX_VALUE;
+
     public ShardConsumerArgument(
             @NonNull ShardInfo shardInfo,
             @NonNull StreamIdentifier streamIdentifier,

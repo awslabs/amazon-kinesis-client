@@ -14,6 +14,7 @@
  */
 package software.amazon.kinesis.lifecycle;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -37,6 +38,7 @@ import software.amazon.kinesis.leases.Lease;
 import software.amazon.kinesis.leases.LeaseCleanupManager;
 import software.amazon.kinesis.leases.LeaseCoordinator;
 import software.amazon.kinesis.leases.LeaseRefresher;
+import software.amazon.kinesis.leases.LeaseRenewer;
 import software.amazon.kinesis.leases.ShardDetector;
 import software.amazon.kinesis.leases.ShardInfo;
 import software.amazon.kinesis.leases.UpdateField;
@@ -120,6 +122,12 @@ public class ShutdownTask implements ConsumerTask {
 
     @NonNull
     private final LeaseCleanupManager leaseCleanupManager;
+
+    /**
+     * Most leases this worker may hold ({@code LeaseManagementConfig#maxLeasesForWorker}). At shard end the child
+     * shards' leases are given to this worker only if it would stay within this limit.
+     */
+    private final int maxLeasesForWorker;
 
     /*
      * Invokes ShardRecordProcessor shutdown() API.
@@ -223,7 +231,7 @@ public class ShutdownTask implements ConsumerTask {
                     leaseKey + " : Lease not owned by the current worker. Leaving ShardEnd handling to new owner.");
         }
         if (!CollectionUtils.isNullOrEmpty(childShards)) {
-            createLeasesForChildShardsIfNotExist(scope);
+            createLeasesForChildShardsIfNotExist(scope, currentShardLease);
             updateLeaseWithChildShards(currentShardLease);
         }
         final LeasePendingDeletion leasePendingDeletion =
@@ -288,7 +296,13 @@ public class ShutdownTask implements ConsumerTask {
         }
     }
 
-    private void createLeasesForChildShardsIfNotExist(MetricsScope scope)
+    /**
+     * Creates the leases for the child shards that don't have one yet. If this worker can renew them and would stay
+     * within {@link #maxLeasesForWorker}, the new leases are owned by the parent lease's owner (this worker) and added
+     * to its renewer, so the children are processed right away by the worker that finished the parent, instead of
+     * waiting to be assigned or taken.
+     */
+    private void createLeasesForChildShardsIfNotExist(MetricsScope scope, Lease parentLease)
             throws DependencyException, InvalidStateException, ProvisionedThroughputException {
         final LeaseRefresher leaseRefresher = leaseCoordinator.leaseRefresher();
 
@@ -325,6 +339,10 @@ public class ShutdownTask implements ConsumerTask {
             }
         }
 
+        final LeaseRenewer leaseRenewer = leaseCoordinator.leaseRenewer();
+        final String childLeaseOwner =
+                canAssignChildLeasesToParentOwner(leaseRenewer) ? parentLease.leaseOwner() : null;
+        final List<Lease> childLeasesToRenew = new ArrayList<>();
         for (ChildShard childShard : childShards) {
             final String leaseKey = ShardInfo.getLeaseKey(shardInfo, childShard.shardId());
             if (leaseRefresher.getLease(leaseKey) == null) {
@@ -333,12 +351,15 @@ public class ShutdownTask implements ConsumerTask {
                         shardDetector.streamIdentifier(),
                         shardInfo.shardId(),
                         leaseKey);
-                final Lease leaseToCreate =
-                        hierarchicalShardSyncer.createLeaseForChildShard(childShard, shardDetector.streamIdentifier());
+                final Lease leaseToCreate = hierarchicalShardSyncer.createLeaseForChildShard(
+                        childShard, shardDetector.streamIdentifier(), childLeaseOwner);
                 final long startTime = System.currentTimeMillis();
                 boolean success = false;
                 try {
-                    leaseRefresher.createLeaseIfNotExists(leaseToCreate);
+                    // Only renew a lease this call created; if another worker created it first, it isn't ours.
+                    if (leaseRefresher.createLeaseIfNotExists(leaseToCreate) && childLeaseOwner != null) {
+                        childLeasesToRenew.add(leaseToCreate);
+                    }
                     success = true;
                 } finally {
                     MetricsUtil.addSuccessAndLatency(scope, "CreateLease", success, startTime, MetricsLevel.DETAILED);
@@ -357,6 +378,16 @@ public class ShutdownTask implements ConsumerTask {
                         leaseToCreate);
             }
         }
+        if (!childLeasesToRenew.isEmpty()) {
+            leaseRenewer.addLeasesToRenew(childLeasesToRenew);
+            MetricsUtil.addCount(
+                    scope, "ChildLeasesAssignedToParentOwner", childLeasesToRenew.size(), MetricsLevel.SUMMARY);
+        }
+    }
+
+    private boolean canAssignChildLeasesToParentOwner(final LeaseRenewer leaseRenewer) {
+        return leaseRenewer != null
+                && (long) leaseRenewer.getCurrentLeaseCount() + childShards.size() <= maxLeasesForWorker;
     }
 
     /**

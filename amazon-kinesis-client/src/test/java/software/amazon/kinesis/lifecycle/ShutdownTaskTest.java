@@ -40,6 +40,7 @@ import software.amazon.kinesis.leases.LeaseCleanupManager;
 import software.amazon.kinesis.leases.LeaseCoordinator;
 import software.amazon.kinesis.leases.LeaseHelper;
 import software.amazon.kinesis.leases.LeaseRefresher;
+import software.amazon.kinesis.leases.LeaseRenewer;
 import software.amazon.kinesis.leases.ShardDetector;
 import software.amazon.kinesis.leases.ShardInfo;
 import software.amazon.kinesis.leases.ShardObjectHelper;
@@ -65,6 +66,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -79,6 +81,7 @@ import static software.amazon.kinesis.lifecycle.ShutdownReason.SHARD_END;
  */
 @RunWith(MockitoJUnitRunner.class)
 public class ShutdownTaskTest {
+    private static final int MAX_LEASES_FOR_WORKER = 10;
     private static final long TASK_BACKOFF_TIME_MILLIS = 1L;
     private static final InitialPositionInStreamExtended INITIAL_POSITION_TRIM_HORIZON =
             InitialPositionInStreamExtended.newInitialPosition(InitialPositionInStream.TRIM_HORIZON);
@@ -135,7 +138,7 @@ public class ShutdownTaskTest {
         final Lease childLease = new Lease();
         childLease.leaseKey("childShardLeaseKey");
         when(hierarchicalShardSyncer.createLeaseForChildShard(
-                        Matchers.any(ChildShard.class), Matchers.any(StreamIdentifier.class)))
+                        Matchers.any(ChildShard.class), Matchers.any(StreamIdentifier.class), Matchers.any()))
                 .thenReturn(childLease);
         lease = setupLease(SHARD_ID, Collections.emptyList());
 
@@ -165,7 +168,7 @@ public class ShutdownTaskTest {
     @Test
     public final void testCallWhenCreatingNewLeasesThrows() throws Exception {
         when(hierarchicalShardSyncer.createLeaseForChildShard(
-                        Matchers.any(ChildShard.class), Matchers.any(StreamIdentifier.class)))
+                        Matchers.any(ChildShard.class), Matchers.any(StreamIdentifier.class), Matchers.any()))
                 .thenThrow(new InvalidStateException("InvalidStateException is thrown"));
 
         final TaskResult result = task.call();
@@ -193,6 +196,56 @@ public class ShutdownTaskTest {
         verify(leaseRefresher).updateLeaseWithMetaInfo(Matchers.any(Lease.class), Matchers.any(UpdateField.class));
         verify(leaseRefresher, times(2)).createLeaseIfNotExists(Matchers.any(Lease.class));
         verify(leaseCleanupManager).enqueueForDeletion(any(LeasePendingDeletion.class));
+    }
+
+    /**
+     * At shard end, a worker that can renew more leases takes the child shards' leases itself: they are created with
+     * the parent lease's owner and added to its renewer.
+     */
+    @Test
+    public final void testShardEnd_childLeasesAssignedToParentOwner() throws Exception {
+        final LeaseRenewer leaseRenewer = mock(LeaseRenewer.class);
+        when(leaseCoordinator.leaseRenewer()).thenReturn(leaseRenewer);
+        when(leaseRenewer.getCurrentLeaseCount()).thenReturn(MAX_LEASES_FOR_WORKER - 2);
+        when(leaseRefresher.createLeaseIfNotExists(Matchers.any(Lease.class))).thenReturn(true);
+
+        final TaskResult result = task.call();
+
+        assertNull(result.getException());
+        verify(hierarchicalShardSyncer, times(2))
+                .createLeaseForChildShard(Matchers.any(ChildShard.class), eq(STREAM_IDENTIFIER), eq(LEASE_OWNER));
+        final ArgumentCaptor<Collection<Lease>> renewed = ArgumentCaptor.forClass(Collection.class);
+        verify(leaseRenewer).addLeasesToRenew(renewed.capture());
+        assertEquals(2, renewed.getValue().size());
+    }
+
+    /** A worker that would go over maxLeasesForWorker leaves the child shards' leases unassigned. */
+    @Test
+    public final void testShardEnd_atMaxLeases_childLeasesUnassigned() throws Exception {
+        final LeaseRenewer leaseRenewer = mock(LeaseRenewer.class);
+        when(leaseCoordinator.leaseRenewer()).thenReturn(leaseRenewer);
+        when(leaseRenewer.getCurrentLeaseCount()).thenReturn(MAX_LEASES_FOR_WORKER - 1);
+        when(leaseRefresher.createLeaseIfNotExists(Matchers.any(Lease.class))).thenReturn(true);
+
+        final TaskResult result = task.call();
+
+        assertNull(result.getException());
+        verify(hierarchicalShardSyncer, times(2))
+                .createLeaseForChildShard(Matchers.any(ChildShard.class), eq(STREAM_IDENTIFIER), isNull());
+        verify(leaseRenewer, never()).addLeasesToRenew(Matchers.any());
+    }
+
+    /** A child lease another worker created first isn't added to this worker's renewer. */
+    @Test
+    public final void testShardEnd_childLeaseCreatedElsewhere_notRenewed() throws Exception {
+        final LeaseRenewer leaseRenewer = mock(LeaseRenewer.class);
+        when(leaseCoordinator.leaseRenewer()).thenReturn(leaseRenewer);
+        when(leaseRefresher.createLeaseIfNotExists(Matchers.any(Lease.class))).thenReturn(false);
+
+        final TaskResult result = task.call();
+
+        assertNull(result.getException());
+        verify(leaseRenewer, never()).addLeasesToRenew(Matchers.any());
     }
 
     /**
@@ -258,7 +311,7 @@ public class ShutdownTaskTest {
         setupLease(mergeChild.parentShards().get(1), Collections.emptyList());
 
         final Lease mockChildLease = mock(Lease.class);
-        when(hierarchicalShardSyncer.createLeaseForChildShard(mergeChild, STREAM_IDENTIFIER))
+        when(hierarchicalShardSyncer.createLeaseForChildShard(eq(mergeChild), eq(STREAM_IDENTIFIER), Matchers.any()))
                 .thenReturn(mockChildLease);
 
         final TaskResult result = createShutdownTask(SHARD_END, Collections.singletonList(mergeChild))
@@ -468,6 +521,7 @@ public class ShutdownTaskTest {
                 NULL_METRICS_FACTORY,
                 childShards,
                 STREAM_IDENTIFIER,
-                leaseCleanupManager);
+                leaseCleanupManager,
+                MAX_LEASES_FOR_WORKER);
     }
 }
