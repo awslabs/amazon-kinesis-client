@@ -1407,10 +1407,10 @@ class LeaseAssignmentManagerTest {
 
         Mockito.verify(scope).addData(eq("NumWorkersOnDeployingVersion"), eq(1.0), any(), any());
         Mockito.verify(scope, Mockito.never())
-                .addData(eq("NumWorkersOnCurrentVersion"), Mockito.anyDouble(), any(), any());
+                .addData(eq("NumWorkersOnPrimaryVersion"), Mockito.anyDouble(), any(), any());
         Mockito.verify(scope).addData(eq("NumOfLeaseReassignmentsDeployingVersion"), Mockito.anyDouble(), any(), any());
         Mockito.verify(scope, Mockito.never())
-                .addData(eq("NumOfLeaseReassignmentsCurrentVersion"), Mockito.anyDouble(), any(), any());
+                .addData(eq("NumOfLeaseReassignmentsPrimaryVersion"), Mockito.anyDouble(), any(), any());
     }
 
     /**
@@ -1434,10 +1434,10 @@ class LeaseAssignmentManagerTest {
 
         leaseAssignmentManagerRunnable.run();
 
-        Mockito.verify(scope).addData(eq("NumWorkersOnCurrentVersion"), eq(2.0), any(), any());
+        Mockito.verify(scope).addData(eq("NumWorkersOnPrimaryVersion"), eq(2.0), any(), any());
         Mockito.verify(scope, Mockito.never())
                 .addData(eq("NumWorkersOnDeployingVersion"), Mockito.anyDouble(), any(), any());
-        Mockito.verify(scope).addData(eq("NumOfLeaseReassignmentsCurrentVersion"), Mockito.anyDouble(), any(), any());
+        Mockito.verify(scope).addData(eq("NumOfLeaseReassignmentsPrimaryVersion"), Mockito.anyDouble(), any(), any());
         Mockito.verify(scope, Mockito.never())
                 .addData(eq("NumOfLeaseReassignmentsDeployingVersion"), Mockito.anyDouble(), any(), any());
     }
@@ -1513,9 +1513,9 @@ class LeaseAssignmentManagerTest {
         Mockito.verify(scope, Mockito.never()).addData(eq("DeployingLeaderRuns"), Mockito.anyDouble(), any(), any());
         for (final String name : new String[] {
             "NumWorkersOnDeployingVersion",
-            "NumWorkersOnCurrentVersion",
+            "NumWorkersOnPrimaryVersion",
             "NumOfLeaseReassignmentsDeployingVersion",
-            "NumOfLeaseReassignmentsCurrentVersion"
+            "NumOfLeaseReassignmentsPrimaryVersion"
         }) {
             Mockito.verify(scope, Mockito.never()).addData(eq(name), Mockito.anyDouble(), any(), any());
         }

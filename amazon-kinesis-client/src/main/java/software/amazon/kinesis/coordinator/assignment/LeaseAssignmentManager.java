@@ -93,9 +93,9 @@ public final class LeaseAssignmentManager {
 
     private static final String METRICS_LEASE_ASSIGNMENT_MANAGER = "LeaseAssignmentManager";
     // Fleet segmenting metrics, emitted only while segmenting is active.
-    static final String METRIC_NUM_WORKERS_ON_CURRENT_VERSION = "NumWorkersOnCurrentVersion";
+    static final String METRIC_NUM_WORKERS_ON_PRIMARY_VERSION = "NumWorkersOnPrimaryVersion";
     static final String METRIC_NUM_WORKERS_ON_DEPLOYING_VERSION = "NumWorkersOnDeployingVersion";
-    static final String METRIC_NUM_LEASE_REASSIGNMENTS_CURRENT_VERSION = "NumOfLeaseReassignmentsCurrentVersion";
+    static final String METRIC_NUM_LEASE_REASSIGNMENTS_PRIMARY_VERSION = "NumOfLeaseReassignmentsPrimaryVersion";
     static final String METRIC_DEPLOYING_LEADER_RUNS_SKIPPED = "DeployingLeaderRunsSkipped";
     static final String METRIC_NUM_LEASE_REASSIGNMENTS_DEPLOYING_VERSION = "NumOfLeaseReassignmentsDeployingVersion";
     private static final String METRICS_INCOMPLETE_EXPIRED_LEASES_ASSIGNMENT =
@@ -310,7 +310,7 @@ public final class LeaseAssignmentManager {
                 if (segmentingHandler.isEnabled()) {
                     metricsScope.addData(
                             inMemoryStorageView.isPrimaryVersionLeader()
-                                    ? METRIC_NUM_LEASE_REASSIGNMENTS_CURRENT_VERSION
+                                    ? METRIC_NUM_LEASE_REASSIGNMENTS_PRIMARY_VERSION
                                     : METRIC_NUM_LEASE_REASSIGNMENTS_DEPLOYING_VERSION,
                             reassignments,
                             StandardUnit.COUNT,
@@ -460,7 +460,7 @@ public final class LeaseAssignmentManager {
 
     /**
      * Publishes the number of active workers on this leader's version, so each leader reports only its own segment
-     * and nothing is published twice. The current leader publishes NumWorkersOnCurrentVersion: workers on its hash
+     * and nothing is published twice. The current leader publishes NumWorkersOnPrimaryVersion: workers on its hash
      * plus workers with no or a stale hash (old or rolled-back code). The deploying leader publishes
      * NumWorkersOnDeployingVersion: workers on its own fresh hash.
      */
@@ -471,7 +471,7 @@ public final class LeaseAssignmentManager {
                 inMemoryStorageView.getLeaseTakingCandidates().size();
         metricsScope.addData(
                 inMemoryStorageView.isPrimaryVersionLeader()
-                        ? METRIC_NUM_WORKERS_ON_CURRENT_VERSION
+                        ? METRIC_NUM_WORKERS_ON_PRIMARY_VERSION
                         : METRIC_NUM_WORKERS_ON_DEPLOYING_VERSION,
                 workersInSegment,
                 StandardUnit.COUNT,
