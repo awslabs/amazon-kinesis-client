@@ -1382,7 +1382,7 @@ class LeaseAssignmentManagerTest {
         leaseAssignmentManagerRunnable.run();
 
         Mockito.verify(scope).addData(eq("DeployingLeaderRuns"), eq(1.0), any(), any());
-        Mockito.verify(scope, Mockito.never()).addData(eq("CurrentLeaderRuns"), Mockito.anyDouble(), any(), any());
+        Mockito.verify(scope, Mockito.never()).addData(eq("PrimaryLeaderRuns"), Mockito.anyDouble(), any(), any());
     }
 
     /**
@@ -1418,7 +1418,7 @@ class LeaseAssignmentManagerTest {
      * on another fresh hash belong to the deploying leader, which reports them.
      */
     @Test
-    void performAssignment_currentLeader_reportsWorkersPerVersionAndReassignments() throws Exception {
+    void performAssignment_primaryLeader_reportsWorkersPerVersionAndReassignments() throws Exception {
         final software.amazon.kinesis.metrics.MetricsScope scope = captureLamMetrics();
         when(mockSegmentingHandler.isEnabled()).thenReturn(true);
         when(mockSegmentingHandler.isPrimaryVersionLeader()).thenReturn(true);
@@ -1509,7 +1509,7 @@ class LeaseAssignmentManagerTest {
 
         leaseAssignmentManagerRunnable.run();
 
-        Mockito.verify(scope, Mockito.never()).addData(eq("CurrentLeaderRuns"), Mockito.anyDouble(), any(), any());
+        Mockito.verify(scope, Mockito.never()).addData(eq("PrimaryLeaderRuns"), Mockito.anyDouble(), any(), any());
         Mockito.verify(scope, Mockito.never()).addData(eq("DeployingLeaderRuns"), Mockito.anyDouble(), any(), any());
         for (final String name : new String[] {
             "NumWorkersOnDeployingVersion",
@@ -1532,7 +1532,7 @@ class LeaseAssignmentManagerTest {
     }
 
     @Test
-    void performAssignment_currentLeader_assignsToAllWorkers() throws Exception {
+    void performAssignment_primaryLeader_assignsToAllWorkers() throws Exception {
         when(mockSegmentingHandler.isPrimaryVersionLeader()).thenReturn(true);
 
         createLeaseAssignmentManager(

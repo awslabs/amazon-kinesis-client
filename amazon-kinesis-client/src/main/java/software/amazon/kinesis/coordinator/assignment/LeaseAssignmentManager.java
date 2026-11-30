@@ -238,7 +238,7 @@ public final class LeaseAssignmentManager {
             // the active fleet splits between the two versions.
             if (segmentingHandler.isEnabled()) {
                 metricsScope.addData(
-                        inMemoryStorageView.isPrimaryVersionLeader() ? "CurrentLeaderRuns" : "DeployingLeaderRuns",
+                        inMemoryStorageView.isPrimaryVersionLeader() ? "PrimaryLeaderRuns" : "DeployingLeaderRuns",
                         1,
                         StandardUnit.COUNT,
                         MetricsLevel.SUMMARY);

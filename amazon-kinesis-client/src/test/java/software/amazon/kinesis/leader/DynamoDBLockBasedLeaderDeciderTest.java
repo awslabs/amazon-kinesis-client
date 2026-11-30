@@ -332,8 +332,8 @@ class DynamoDBLockBasedLeaderDeciderTest {
     @Test
     void isLeader_keyChanges_newLockUnavailable_keepsHeldLockUntilNewOneIsAcquired() throws InterruptedException {
         when(mockSegmentingHandler.isEnabled()).thenReturn(true);
-        final DynamoDBLockBasedLeaderDecider currentLeader = workerIdToLeaderDeciderMap.get(getWorkerId(0));
-        assertTrue(currentLeader.isLeader(getWorkerId(0)));
+        final DynamoDBLockBasedLeaderDecider primaryLeader = workerIdToLeaderDeciderMap.get(getWorkerId(0));
+        assertTrue(primaryLeader.isLeader(getWorkerId(0)));
 
         final String workerId = getWorkerId(1);
         final DynamoDBLockBasedLeaderDecider decider = workerIdToLeaderDeciderMap.get(workerId);
@@ -355,7 +355,7 @@ class DynamoDBLockBasedLeaderDeciderTest {
         verify(mockSegmentingHandler, never()).setHeldLeaderLockKey(eq(null), anyBoolean());
 
         // The current Leader goes away; at the next key re-evaluation the worker moves to Leader.
-        currentLeader.shutdown();
+        primaryLeader.shutdown();
         Thread.sleep(20);
         assertTrue(decider.isLeader(workerId));
         assertEquals(

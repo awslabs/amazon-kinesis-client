@@ -1729,7 +1729,7 @@ public class SchedulerTest {
     }
 
     @Test
-    public void runProcessLoop_currentLeader_runsStreamSyncAndStreamInfo() throws Exception {
+    public void runProcessLoop_primaryLeader_runsStreamSyncAndStreamInfo() throws Exception {
         final Scheduler schedulerSpy = setUpLeaderForProcessLoop(true);
 
         schedulerSpy.runProcessLoop();
