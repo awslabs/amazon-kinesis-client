@@ -18,14 +18,15 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import lombok.extern.slf4j.Slf4j;
 import software.amazon.awssdk.services.dynamodb.DynamoDbAsyncClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.DescribeTableRequest;
 import software.amazon.awssdk.services.dynamodb.model.ExpectedAttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.ResourceNotFoundException;
 import software.amazon.kinesis.annotations.KinesisClientInternalApi;
-import software.amazon.kinesis.common.FutureUtils;
 import software.amazon.kinesis.coordinator.CoordinatorConfig;
 import software.amazon.kinesis.coordinator.CoordinatorState;
 import software.amazon.kinesis.leases.EntityType;
@@ -85,7 +86,7 @@ public class LegacyTableCoordinatorStateDAODelegate extends CoordinatorStateDAOD
         final DescribeTableRequest request =
                 DescribeTableRequest.builder().tableName(tableName).build();
         try {
-            FutureUtils.unwrappingFuture(() -> dynamoDbAsyncClient.describeTable(request));
+            getWithTimeout(dynamoDbAsyncClient.describeTable(request), "describing table " + tableName);
             log.info("Legacy coordinator state table {} exists, delegate enabled", tableName);
             enabled = true;
         } catch (final ResourceNotFoundException e) {
@@ -147,6 +148,16 @@ public class LegacyTableCoordinatorStateDAODelegate extends CoordinatorStateDAOD
             throw new InvalidStateException("Legacy table does not exist, cannot update coordinator state");
         }
         return super.updateCoordinatorStateWithExpectation(state, expectations);
+    }
+
+    @Override
+    public Optional<Map<String, AttributeValue>> updateAttributesIfMatch(
+            final String key, final Map<String, AttributeValue> updates, final Map<String, AttributeValue> expected)
+            throws DependencyException, InvalidStateException, ProvisionedThroughputException {
+        if (!enabled) {
+            throw new InvalidStateException("Legacy table does not exist, cannot update coordinator state");
+        }
+        return super.updateAttributesIfMatch(key, updates, expected);
     }
 
     @Override
