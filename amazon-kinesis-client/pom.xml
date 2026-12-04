@@ -53,7 +53,7 @@
     <sqlite4java.native>libsqlite4java</sqlite4java.native>
     <sqlite4java.libpath>${project.build.directory}/test-lib</sqlite4java.libpath>
     <slf4j.version>2.0.13</slf4j.version>
-    <opentelemetry.version>1.60.1</opentelemetry.version>
+    <opentelemetry.version>1.68.0</opentelemetry.version>
     <gsr.version>1.1.27</gsr.version>
     <skipUTs>false</skipUTs>
     <skipITs>true</skipITs>
