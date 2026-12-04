@@ -15,7 +15,6 @@
 
 package software.amazon.kinesis.coordinator.assignment;
 
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -52,7 +51,7 @@ public final class LeaseCountBasedLeaseAssignmentDecider implements LeaseAssignm
 
     /**
      * Assigns expired or unassigned leases to workers with the fewest current leases.
-     * Leases are sorted by lastCounterIncrementNanos to ensure consistent assignment order.
+     * Leases are assigned in the order given; the LeaseAssignmentManager sorts them.
      *
      * @param expiredOrUnAssignedLeases list of leases that need to be assigned to workers
      */
@@ -62,8 +61,6 @@ public final class LeaseCountBasedLeaseAssignmentDecider implements LeaseAssignm
                 || inMemoryStorageView.getActiveWorkerIdSet().isEmpty()) {
             return;
         }
-
-        expiredOrUnAssignedLeases.sort(Comparator.comparingLong(Lease::lastCounterIncrementNanos));
 
         final Map<String, Integer> leaseCountPerActiveWorker = getActiveWorkerLeaseCounts();
         final int target = calculateTargetLeaseCount();

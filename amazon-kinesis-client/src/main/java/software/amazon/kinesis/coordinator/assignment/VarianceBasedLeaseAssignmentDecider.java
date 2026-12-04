@@ -109,10 +109,7 @@ public final class VarianceBasedLeaseAssignmentDecider implements LeaseAssignmen
 
     @Override
     public void assignExpiredOrUnassignedLeases(final List<Lease> expiredOrUnAssignedLeases) {
-        // Sort the expiredOrUnAssignedLeases using lastCounterIncrementNanos such that leases expired first are
-        // picked first.
-        // Unassigned leases have lastCounterIncrementNanos as zero and thus assigned first.
-        Collections.sort(expiredOrUnAssignedLeases, Comparator.comparing(Lease::lastCounterIncrementNanos));
+        // Leases are assigned in the order given; the LeaseAssignmentManager sorts them.
         final Set<Lease> assignedLeases = new HashSet<>();
         for (final Lease lease : expiredOrUnAssignedLeases) {
             final WorkerMetricStats workerToAssignLease = assignableWorkerSortedByAvailableCapacity.poll();

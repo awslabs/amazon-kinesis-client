@@ -3,9 +3,13 @@ package software.amazon.kinesis.coordinator.assignment;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -23,6 +27,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import software.amazon.awssdk.core.util.DefaultSdkAutoConstructList;
@@ -36,7 +42,11 @@ import software.amazon.awssdk.services.dynamodb.model.ProvisionedThroughput;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
 import software.amazon.kinesis.common.DdbTableConfig;
+import software.amazon.kinesis.common.StreamConfig;
+import software.amazon.kinesis.common.StreamIdentifier;
 import software.amazon.kinesis.coordinator.LeaderDecider;
+import software.amazon.kinesis.coordinator.assignment.helpers.ShardEndLeaseDeletionHelper;
+import software.amazon.kinesis.coordinator.assignment.helpers.ShardEndLeaseEvictionHelper;
 import software.amazon.kinesis.coordinator.delegate.LeaseTableCoordinatorStateDAODelegate;
 import software.amazon.kinesis.coordinator.migration.TableMigrationStatus;
 import software.amazon.kinesis.coordinator.migration.TableMigrationStatusProvider;
@@ -44,34 +54,43 @@ import software.amazon.kinesis.coordinator.streamInfo.StreamIdCacheManager;
 import software.amazon.kinesis.leases.EntityDAO;
 import software.amazon.kinesis.leases.Lease;
 import software.amazon.kinesis.leases.LeaseAssignmentStrategy;
+import software.amazon.kinesis.leases.LeaseCleanupManager;
 import software.amazon.kinesis.leases.LeaseManagementConfig;
 import software.amazon.kinesis.leases.LeaseManagementConfig.WorkerMetricsTableConfig;
 import software.amazon.kinesis.leases.LeaseRefresher;
 import software.amazon.kinesis.leases.LeaseSerializer;
+import software.amazon.kinesis.leases.ShardDetector;
 import software.amazon.kinesis.leases.dynamodb.DynamoDBLeaseRefresher;
 import software.amazon.kinesis.leases.dynamodb.DynamoDBLeaseSerializer;
 import software.amazon.kinesis.leases.dynamodb.DynamoDBLeaseTableDao;
 import software.amazon.kinesis.leases.dynamodb.TableCreatorCallback;
 import software.amazon.kinesis.leases.exceptions.DependencyException;
 import software.amazon.kinesis.leases.exceptions.InvalidStateException;
+import software.amazon.kinesis.leases.exceptions.LeasePendingDeletion;
 import software.amazon.kinesis.leases.exceptions.ProvisionedThroughputException;
 import software.amazon.kinesis.metrics.NullMetricsFactory;
+import software.amazon.kinesis.retrieval.kpl.ExtendedSequenceNumber;
 import software.amazon.kinesis.worker.metricstats.WorkerMetricStats;
 import software.amazon.kinesis.worker.metricstats.WorkerMetricStats.LeaseTableWorkerMetricStats;
 import software.amazon.kinesis.worker.metricstats.WorkerMetricStatsDAO;
 import software.amazon.kinesis.worker.metricstats.delegate.LegacyTableWorkerMetricStatsDAODelegate;
 
+import static java.util.Objects.isNull;
 import static java.util.Objects.nonNull;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -120,6 +139,16 @@ class LeaseAssignmentManagerTest {
             Runtime.getRuntime().availableProcessors());
     private WorkerMetricStatsDAO workerMetricsDAO;
     private TableMigrationStatusProvider mockProvider;
+    private LeaseCleanupManager mockLeaseCleanupManager;
+    /** LeaseManagementConfig's cleanupLeasesUponShardCompletion, passed to the ShardEndLeaseDeletionHelper. */
+    private boolean cleanupLeasesUponShardCompletion = true;
+
+    private static final StreamConfig STREAM_CONFIG =
+            new StreamConfig(StreamIdentifier.singleStreamInstance("stream"), null);
+    /** Stands in for the Scheduler's map of tracked streams; holds the one stream of this single-stream test app. */
+    private final Map<StreamIdentifier, StreamConfig> currentStreamConfigMap = new HashMap<>();
+
+    private final ShardDetector mockShardDetector = mock(ShardDetector.class);
 
     @BeforeEach
     void setup() throws ProvisionedThroughputException, DependencyException {
@@ -132,6 +161,8 @@ class LeaseAssignmentManagerTest {
         workerMetricsDAO =
                 new WorkerMetricStatsDAO(dynamoDbAsyncClient, config, LEASE_TABLE_NAME, 10000L, mockProvider);
         workerMetricsDAO.initialize();
+        mockLeaseCleanupManager = Mockito.mock(LeaseCleanupManager.class);
+        currentStreamConfigMap.put(STREAM_CONFIG.streamIdentifier(), STREAM_CONFIG);
         mockLeaderDecider = Mockito.mock(LeaderDecider.class);
         scheduledExecutorService = Mockito.mock(ScheduledExecutorService.class);
         scheduledFuture = Mockito.mock(ScheduledFuture.class);
@@ -1245,7 +1276,12 @@ class LeaseAssignmentManagerTest {
                 LeaseAssignmentStrategy.WORKER_UTILIZATION_AWARE,
                 2 * failoverTimeMillis,
                 streamIdCacheManager,
-                Mockito.mock(LAMDataManager.class));
+                Mockito.mock(LAMDataManager.class),
+                new ShardEndLeaseDeletionHelper(
+                        mockLeaseCleanupManager,
+                        cleanupLeasesUponShardCompletion,
+                        currentStreamConfigMap,
+                        streamConfig -> streamConfig == STREAM_CONFIG ? mockShardDetector : null));
 
         leaseAssignmentManager.start();
 
@@ -1277,7 +1313,12 @@ class LeaseAssignmentManagerTest {
                 LeaseAssignmentStrategy.WORKER_UTILIZATION_AWARE,
                 leaseAssignmentIntervalMillis,
                 streamIdCacheManager,
-                Mockito.mock(LAMDataManager.class));
+                Mockito.mock(LAMDataManager.class),
+                new ShardEndLeaseDeletionHelper(
+                        mockLeaseCleanupManager,
+                        cleanupLeasesUponShardCompletion,
+                        currentStreamConfigMap,
+                        streamConfig -> streamConfig == STREAM_CONFIG ? mockShardDetector : null));
 
         leaseAssignmentManager.start();
 
@@ -1286,21 +1327,405 @@ class LeaseAssignmentManagerTest {
                         any(Runnable.class), eq(0L), eq(leaseAssignmentIntervalMillis), eq(TimeUnit.MILLISECONDS));
     }
 
-    private LeaseAssignmentManager createLeaseAssignmentManager(
-            final LeaseManagementConfig.WorkerUtilizationAwareAssignmentConfig config,
-            final Long leaseDurationMillis,
-            final Supplier<Long> nanoTimeProvider,
-            final int maxLeasesPerWorker) {
+    // =====================================================================================================
+    // Freeing slots held by SHARD_END and blocked leases, ready-first assignment, and queueing SHARD_END leases
+    // for deletion. In these tests, "ready" means every parent lease is at SHARD_END or gone, and "blocked" means a
+    // parent lease still exists and isn't at SHARD_END.
+    // =====================================================================================================
 
-        return createLeaseAssignmentManager(
-                config, leaseDurationMillis, nanoTimeProvider, maxLeasesPerWorker, leaseRefresher, workerMetricsDAO);
+    private static final String WORKER_A = "workerA";
+    private static final String WORKER_B = "workerB";
+
+    /**
+     * A worker at maxLeasesForWorker whose only lease is at SHARD_END: the leader evicts it before assigning, so its
+     * ready child gets the freed slot in the same run, and the SHARD_END lease isn't assigned again.
+     */
+    @ParameterizedTest
+    @EnumSource(LeaseAssignmentStrategy.class)
+    void performAssignment_ownedShardEndLease_evictedAndItsSlotAssignedInSameRun(final LeaseAssignmentStrategy strategy)
+            throws Exception {
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20), 100L, System::nanoTime, 1, strategy);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+        populateLeasesInLeaseTable(shardEndLease("parent", WORKER_A, "child"), childLease("child", null, "parent"));
+
+        leaseAssignmentManagerRunnable.run();
+
+        assertNull(leaseRefresher.getLease("parent").leaseOwner());
+        assertEquals(WORKER_A, leaseRefresher.getLease("child").leaseOwner());
+    }
+
+    /** An unowned SHARD_END lease is never assigned, even to a worker with free slots. */
+    @Test
+    void performAssignment_unownedShardEndLease_notAssigned() throws Exception {
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                100L,
+                System::nanoTime,
+                5,
+                LeaseAssignmentStrategy.LEASE_COUNT_BASED);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+        populateLeasesInLeaseTable(shardEndLease("parent", null, "child"), childLease("child", WORKER_A, "parent"));
+
+        leaseAssignmentManagerRunnable.run();
+
+        assertNull(leaseRefresher.getLease("parent").leaseOwner());
+    }
+
+    /**
+     * An eviction call that throws (here, throttling), below the per-run failure limit: the run goes on, but the
+     * SHARD_END lease keeps its owner and its slot, so nothing is assigned into the slot it would have freed. The
+     * lease being queued for deletion is what shows the run went on: queueing is the last step of a run, after the
+     * assignments, so it only happens if the failed eviction didn't end the run. Relies on
+     * {@link ShardEndLeaseEvictionHelper#MAX_FAILED_LEASE_EVICTIONS_PER_RUN} being more than 1, so one failed eviction
+     * doesn't fail the run.
+     */
+    @ParameterizedTest
+    @EnumSource(LeaseAssignmentStrategy.class)
+    void performAssignment_evictionThrows_slotStaysCountedAndRunContinues(final LeaseAssignmentStrategy strategy)
+            throws Exception {
+        final LeaseRefresher throttledRefresher = Mockito.spy(leaseRefresher);
+        Mockito.doThrow(new ProvisionedThroughputException("throttled", null))
+                .when(throttledRefresher)
+                .evictLease(any(Lease.class));
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                100L,
+                System::nanoTime,
+                1,
+                throttledRefresher,
+                entityDAO,
+                workerMetricsDAO,
+                strategy);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+        populateLeasesInLeaseTable(shardEndLease("parent", WORKER_A, "child"), childLease("child", null, "parent"));
+
+        leaseAssignmentManagerRunnable.run();
+
+        assertEquals(WORKER_A, leaseRefresher.getLease("parent").leaseOwner());
+        assertNull(leaseRefresher.getLease("child").leaseOwner());
+        // Queueing for deletion is the last step of a run, so it happening shows the run went on.
+        verify(mockLeaseCleanupManager).enqueueForDeletion(any());
+    }
+
+    /**
+     * MAX_FAILED_LEASE_EVICTIONS_PER_RUN eviction calls throw: the run fails before assigning anything (even a lease
+     * the worker has room for) or queueing anything.
+     */
+    @ParameterizedTest
+    @EnumSource(LeaseAssignmentStrategy.class)
+    void performAssignment_tooManyEvictionsThrow_runFailsBeforeAssigning(final LeaseAssignmentStrategy strategy)
+            throws Exception {
+        final LeaseRefresher throttledRefresher = Mockito.spy(leaseRefresher);
+        Mockito.doThrow(new ProvisionedThroughputException("throttled", null))
+                .when(throttledRefresher)
+                .evictLease(any(Lease.class));
+        final int shardEndLeases = ShardEndLeaseEvictionHelper.MAX_FAILED_LEASE_EVICTIONS_PER_RUN;
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                100L,
+                System::nanoTime,
+                shardEndLeases + 5,
+                throttledRefresher,
+                entityDAO,
+                workerMetricsDAO,
+                strategy);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+        for (int i = 0; i < shardEndLeases; i++) {
+            populateLeasesInLeaseTable(shardEndLease("done" + i, WORKER_A, "next" + i));
+        }
+        populateLeasesInLeaseTable(childLease("ready", null));
+
+        leaseAssignmentManagerRunnable.run();
+
+        assertNull(leaseRefresher.getLease("ready").leaseOwner());
+        verify(mockLeaseCleanupManager, never()).enqueueForDeletion(any());
+    }
+
+    /**
+     * An eviction whose condition fails (the lease changed hands since the scan) isn't an error, but the slot stays
+     * counted, so the worker at maxLeasesForWorker gets nothing new. A failed condition counts toward the per-run
+     * failure limit; this test relies on {@link ShardEndLeaseEvictionHelper#MAX_FAILED_LEASE_EVICTIONS_PER_RUN} being
+     * more than 1, so one failure doesn't fail the run.
+     */
+    @ParameterizedTest
+    @EnumSource(LeaseAssignmentStrategy.class)
+    void performAssignment_evictionConditionFails_slotStaysCounted(final LeaseAssignmentStrategy strategy)
+            throws Exception {
+        final LeaseRefresher refresher = Mockito.spy(leaseRefresher);
+        Mockito.doReturn(false).when(refresher).evictLease(any(Lease.class));
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                100L,
+                System::nanoTime,
+                1,
+                refresher,
+                entityDAO,
+                workerMetricsDAO,
+                strategy);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+        populateLeasesInLeaseTable(shardEndLease("parent", WORKER_A, "child"), childLease("child", null, "parent"));
+
+        leaseAssignmentManagerRunnable.run();
+
+        assertEquals(WORKER_A, leaseRefresher.getLease("parent").leaseOwner());
+        assertNull(leaseRefresher.getLease("child").leaseOwner());
+    }
+
+    /**
+     * One free slot, a ready lease, and a merge child still waiting on its other parent: the ready lease gets the
+     * slot. (Capacity isn't short, so nothing is evicted.)
+     */
+    @ParameterizedTest
+    @EnumSource(LeaseAssignmentStrategy.class)
+    void performAssignment_readyLeaseAssignedBeforeBlockedLease(final LeaseAssignmentStrategy strategy)
+            throws Exception {
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20), 100L, System::nanoTime, 1, strategy);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_B));
+        populateLeasesInLeaseTable(
+                shardEndLease("finishedParent", null, "mergeChild"),
+                childLease("runningParent", WORKER_B),
+                childLease("mergeChild", null, "finishedParent", "runningParent"),
+                childLease("ready", null));
+
+        leaseAssignmentManagerRunnable.run();
+
+        assertEquals(WORKER_A, leaseRefresher.getLease("ready").leaseOwner());
+        assertNull(leaseRefresher.getLease("mergeChild").leaseOwner());
+        assertEquals(WORKER_B, leaseRefresher.getLease("runningParent").leaseOwner());
+    }
+
+    /**
+     * A blocked lease (still waiting on a parent) keeps its slot even when a ready lease needs one and none are free:
+     * only SHARD_END leases are evicted. The ready lease gets a slot once one frees up.
+     */
+    @Test
+    void performAssignment_noFreeSlotForReadyLease_blockedLeaseKeepsItsSlot() throws Exception {
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                100L,
+                System::nanoTime,
+                1,
+                LeaseAssignmentStrategy.LEASE_COUNT_BASED);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+        populateLeasesInLeaseTable(
+                childLease("blocked", WORKER_A, "done", "unownedParent"),
+                shardEndLease("done", null, "blocked"),
+                childLease("unownedParent", null));
+
+        leaseAssignmentManagerRunnable.run();
+
+        assertEquals(WORKER_A, leaseRefresher.getLease("blocked").leaseOwner());
+        assertNull(leaseRefresher.getLease("unownedParent").leaseOwner());
+    }
+
+    /**
+     * Free slots cover the ready leases: no blocked lease is evicted, and a slot left after the ready leases goes to a
+     * blocked lease. The leases are one split: an open parent, which is ready, and its two children, which are blocked
+     * until the parent reaches SHARD_END. Worker A holds one child and has two free slots: the parent gets the first,
+     * and the other child gets the spare.
+     */
+    @Test
+    void performAssignment_freeSlotsCoverReadyLeases_keepsBlockedLeasesAndGivesThemSpareSlots() throws Exception {
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                100L,
+                System::nanoTime,
+                3,
+                LeaseAssignmentStrategy.LEASE_COUNT_BASED);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+        populateLeasesInLeaseTable(
+                childLease("parent", null),
+                childLease("ownedChild", WORKER_A, "parent"),
+                childLease("unownedChild", null, "parent"));
+        final Long ownedChildLeaseCounter =
+                leaseRefresher.getLease("ownedChild").leaseCounter();
+
+        leaseAssignmentManagerRunnable.run();
+
+        // ownedChild kept its slot: evicting or reassigning it would have incremented its leaseCounter, and with one
+        // worker an eviction followed by a reassignment would end with the same owner.
+        assertEquals(WORKER_A, leaseRefresher.getLease("ownedChild").leaseOwner());
+        assertEquals(
+                ownedChildLeaseCounter, leaseRefresher.getLease("ownedChild").leaseCounter());
+        assertEquals(WORKER_A, leaseRefresher.getLease("parent").leaseOwner());
+        assertEquals(WORKER_A, leaseRefresher.getLease("unownedChild").leaseOwner());
+    }
+
+    /**
+     * Every SHARD_END lease is queued for deletion once per leadership term (not again on the next run), whether or
+     * not it was owned.
+     */
+    @Test
+    void performAssignment_shardEndLeases_queuedOnce() throws Exception {
+        // 1. Worker A is the only worker, and can hold up to 5 leases.
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                100L,
+                System::nanoTime,
+                5,
+                LeaseAssignmentStrategy.LEASE_COUNT_BASED);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+
+        // 2. Three generations: parent and child are both at SHARD_END (parent owned by A, child unowned), and
+        //    grandchild is still processing on A, so it isn't queued.
+        final Lease parent = shardEndLease("parent", WORKER_A, "child");
+        final Lease child = childLease("child", null, "parent");
+        child.checkpoint(ExtendedSequenceNumber.SHARD_END);
+        child.childShardIds(Collections.singletonList("grandchild"));
+        final Lease grandchild = childLease("grandchild", WORKER_A, "child");
+        populateLeasesInLeaseTable(parent, child, grandchild);
+
+        // 3. Run twice: the second run must not queue them again.
+        leaseAssignmentManagerRunnable.run();
+        leaseAssignmentManagerRunnable.run();
+
+        // 4. Exactly two requests across both runs, one for each SHARD_END lease.
+        final ArgumentCaptor<LeasePendingDeletion> queued = ArgumentCaptor.forClass(LeasePendingDeletion.class);
+        verify(mockLeaseCleanupManager, Mockito.times(2)).enqueueForDeletion(queued.capture());
+        final Map<String, LeasePendingDeletion> queuedByLeaseKey = queued.getAllValues().stream()
+                .collect(Collectors.toMap(pending -> pending.lease().leaseKey(), pending -> pending));
+        assertEquals(new HashSet<>(Arrays.asList("parent", "child")), queuedByLeaseKey.keySet());
+
+        // 5. Each request is built for its own lease; the child's ShardInfo also carries its parent shard.
+        assertDeletionRequestFor(queuedByLeaseKey.get("parent"), "parent", Collections.emptyList());
+        assertDeletionRequestFor(queuedByLeaseKey.get("child"), "child", Collections.singletonList("parent"));
+    }
+
+    /**
+     * The deletion request is for the given single-stream lease, built the way ShutdownTask builds one: the test's
+     * stream, a ShardInfo for the lease with its parent shards, and the stream's ShardDetector.
+     */
+    private void assertDeletionRequestFor(
+            final LeasePendingDeletion pending, final String leaseKey, final List<String> parentShardIds) {
+        assertEquals(leaseKey, pending.lease().leaseKey());
+        assertEquals(STREAM_CONFIG.streamIdentifier(), pending.streamIdentifier());
+        assertEquals(leaseKey, pending.shardInfo().shardId());
+        assertEquals(parentShardIds, pending.shardInfo().parentShardIds());
+        assertEquals(mockShardDetector, pending.shardDetector());
+    }
+
+    /**
+     * From run to run, the leader queues only the SHARD_END leases it hasn't queued yet, and forgets the ones that
+     * have since been deleted from the lease table: a lease with a forgotten key that's at SHARD_END again is queued
+     * again.
+     */
+    @Test
+    void performAssignment_shardEndLeasesAcrossRuns_queuesOnlyNewOnesAndForgetsDeletedOnes() throws Exception {
+        // 1. Worker A is the only worker, and can hold up to 5 leases.
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                100L,
+                System::nanoTime,
+                5,
+                LeaseAssignmentStrategy.LEASE_COUNT_BASED);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+
+        // 2. Run 1: leases A and B are at SHARD_END, so both are queued.
+        populateLeasesInLeaseTable(shardEndLease("leaseA", null), shardEndLease("leaseB", null));
+        assertEquals(new HashSet<>(Arrays.asList("leaseA", "leaseB")), queuedLeaseKeysInRun());
+
+        // 3. Run 2: A was deleted (as a LeaseCleanupManager would), B is still waiting, and C has reached SHARD_END,
+        //    so only C is queued.
+        leaseRefresher.deleteLease(leaseRefresher.getLease("leaseA"));
+        populateLeasesInLeaseTable(shardEndLease("leaseC", null));
+        assertEquals(Collections.singleton("leaseC"), queuedLeaseKeysInRun());
+
+        // 4. Run 3: a lease with A's key is at SHARD_END again. A was forgotten in run 2, so it's queued again; B and C
+        //    aren't.
+        populateLeasesInLeaseTable(shardEndLease("leaseA", null));
+        assertEquals(Collections.singleton("leaseA"), queuedLeaseKeysInRun());
+    }
+
+    /**
+     * Runs the leader once, and returns the keys of the leases it queued for deletion in that run. Leases are queued
+     * in no particular order within a run, so it's a set.
+     */
+    private Set<String> queuedLeaseKeysInRun() {
+        clearInvocations(mockLeaseCleanupManager);
+        leaseAssignmentManagerRunnable.run();
+        final ArgumentCaptor<LeasePendingDeletion> queued = ArgumentCaptor.forClass(LeasePendingDeletion.class);
+        verify(mockLeaseCleanupManager, atLeast(0)).enqueueForDeletion(queued.capture());
+        return queued.getAllValues().stream()
+                .map(pending -> pending.lease().leaseKey())
+                .collect(Collectors.toSet());
+    }
+
+    /** With cleanupLeasesUponShardCompletion off, nothing is queued, but SHARD_END leases are still evicted. */
+    @Test
+    void performAssignment_cleanupDisabled_evictsButDoesNotQueue() throws Exception {
+        cleanupLeasesUponShardCompletion = false;
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                100L,
+                System::nanoTime,
+                5,
+                LeaseAssignmentStrategy.LEASE_COUNT_BASED);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+        populateLeasesInLeaseTable(shardEndLease("parent", WORKER_A, "child"), childLease("child", WORKER_A, "parent"));
+
+        leaseAssignmentManagerRunnable.run();
+
+        assertNull(leaseRefresher.getLease("parent").leaseOwner());
+        verify(mockLeaseCleanupManager, never()).enqueueForDeletion(any());
+    }
+
+    /**
+     * A SHARD_END lease whose stream this worker doesn't track isn't queued, and is queued on a later run once the
+     * stream is tracked.
+     */
+    @Test
+    void performAssignment_untrackedStream_queuedOnceItCanBe() throws Exception {
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                100L,
+                System::nanoTime,
+                5,
+                LeaseAssignmentStrategy.LEASE_COUNT_BASED);
+        workerMetricsDAO.updateMetrics(createDummyDefaultWorkerMetrics(WORKER_A));
+        populateLeasesInLeaseTable(shardEndLease("parent", null, "child"), childLease("child", WORKER_A, "parent"));
+        currentStreamConfigMap.clear();
+
+        leaseAssignmentManagerRunnable.run();
+        verify(mockLeaseCleanupManager, never()).enqueueForDeletion(any());
+
+        currentStreamConfigMap.put(STREAM_CONFIG.streamIdentifier(), STREAM_CONFIG);
+        leaseAssignmentManagerRunnable.run();
+        verify(mockLeaseCleanupManager, Mockito.times(1)).enqueueForDeletion(any());
+    }
+
+    /** A lease at SHARD_END whose children have leases, owned by {@code owner} (null for unowned). */
+    private Lease shardEndLease(final String leaseKey, final String owner, final String... childLeaseKeys) {
+        final Lease lease = isNull(owner) ? createDummyUnAssignedLease(leaseKey) : createDummyLease(leaseKey, owner);
+        lease.checkpoint(ExtendedSequenceNumber.SHARD_END);
+        lease.childShardIds(Arrays.asList(childLeaseKeys));
+        return lease;
+    }
+
+    /** A lease that isn't at SHARD_END, with the given parent leases, owned by {@code owner} (null for unowned). */
+    private Lease childLease(final String leaseKey, final String owner, final String... parentLeaseKeys) {
+        final Lease lease = isNull(owner) ? createDummyUnAssignedLease(leaseKey) : createDummyLease(leaseKey, owner);
+        lease.parentShardIds(Arrays.asList(parentLeaseKeys));
+        return lease;
     }
 
     private LeaseAssignmentManager createLeaseAssignmentManager(
             final LeaseManagementConfig.WorkerUtilizationAwareAssignmentConfig config,
             final Long leaseDurationMillis,
             final Supplier<Long> nanoTimeProvider,
-            final int maxLeasesPerWorker,
+            final int maxLeasesForWorker) {
+
+        return createLeaseAssignmentManager(
+                config, leaseDurationMillis, nanoTimeProvider, maxLeasesForWorker, leaseRefresher, workerMetricsDAO);
+    }
+
+    private LeaseAssignmentManager createLeaseAssignmentManager(
+            final LeaseManagementConfig.WorkerUtilizationAwareAssignmentConfig config,
+            final Long leaseDurationMillis,
+            final Supplier<Long> nanoTimeProvider,
+            final int maxLeasesForWorker,
             LeaseRefresher leaseRefresher,
             WorkerMetricStatsDAO workerMetricStatsDao) {
 
@@ -1308,7 +1733,7 @@ class LeaseAssignmentManagerTest {
                 config,
                 leaseDurationMillis,
                 nanoTimeProvider,
-                maxLeasesPerWorker,
+                maxLeasesForWorker,
                 leaseRefresher,
                 entityDAO,
                 workerMetricStatsDao,
@@ -1319,14 +1744,14 @@ class LeaseAssignmentManagerTest {
             final LeaseManagementConfig.WorkerUtilizationAwareAssignmentConfig config,
             final Long leaseDurationMillis,
             final Supplier<Long> nanoTimeProvider,
-            final int maxLeasesPerWorker,
+            final int maxLeasesForWorker,
             final LeaseAssignmentStrategy strategy) {
 
         return createLeaseAssignmentManagerWithStrategy(
                 config,
                 leaseDurationMillis,
                 nanoTimeProvider,
-                maxLeasesPerWorker,
+                maxLeasesForWorker,
                 leaseRefresher,
                 entityDAO,
                 workerMetricsDAO,
@@ -1337,7 +1762,7 @@ class LeaseAssignmentManagerTest {
             final LeaseManagementConfig.WorkerUtilizationAwareAssignmentConfig config,
             final Long leaseDurationMillis,
             final Supplier<Long> nanoTimeProvider,
-            final int maxLeasesPerWorker,
+            final int maxLeasesForWorker,
             LeaseRefresher leaseRefresher,
             EntityDAO entityDAO,
             WorkerMetricStatsDAO workerMetricStatsDao,
@@ -1361,12 +1786,17 @@ class LeaseAssignmentManagerTest {
                 new NullMetricsFactory(),
                 scheduledExecutorService,
                 nanoTimeProvider,
-                maxLeasesPerWorker,
+                maxLeasesForWorker,
                 gracefulLeaseHandoffConfig,
                 strategy,
                 2 * leaseDurationMillis,
                 streamIdCacheManager,
-                lamDataManager);
+                lamDataManager,
+                new ShardEndLeaseDeletionHelper(
+                        mockLeaseCleanupManager,
+                        cleanupLeasesUponShardCompletion,
+                        currentStreamConfigMap,
+                        streamConfig -> streamConfig == STREAM_CONFIG ? mockShardDetector : null));
         leaseAssignmentManager.start();
         return leaseAssignmentManager;
     }
