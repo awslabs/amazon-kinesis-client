@@ -269,6 +269,13 @@ public final class LeaseAssignmentManager {
             // the slots that were actually freed (VarianceBasedLeaseAssignmentDecider reads worker capacity in its
             // constructor). Throws (ending this run before any assignment) if too many evictions fail. The helper is
             // created for this run because it works on this run's in-memory view; it keeps nothing between runs.
+            // This isn't limited to the primary version Leader, unlike assigning expired or unassigned leases: during
+            // an
+            // algorithm-migration deployment the DeployingLeader evicts too, so the change takes effect as soon as a
+            // leader running it is elected. Two leaders evicting at once is safe. evictLease is conditional on the
+            // lease's owner, so a lease the other leader already evicted fails the condition and is left alone, and
+            // eviction leaves a lease unowned without giving it to another worker, so it never moves leases between
+            // the two versions' workers. The primary then assigns the freed leases' ready children.
             new ShardEndLeaseEvictionHelper(leaseRefresher, LEASE_ASSIGNMENT_CALL_THREAD_POOL, inMemoryStorageView)
                     .parallelyEvictOwnedShardEndLeases(
                             shardEndLeases.stream()
@@ -340,7 +347,8 @@ public final class LeaseAssignmentManager {
             parallelyAssignLeases(inMemoryStorageView, metricsScope);
             // Queue every SHARD_END lease for deletion in this worker's LeaseCleanupManager. A lease is usually also
             // queued by the ShutdownTask of the worker that finished its shard, so the same lease can be cleaned up by
-            // more than one LeaseCleanupManager. That's harmless; see ShardEndLeaseDeletionHelper.
+            // more than one LeaseCleanupManager. That's harmless; see ShardEndLeaseDeletionHelper. Like eviction, this
+            // runs on both leaders during an algorithm-migration deployment, so each lease is queued by both.
             shardEndLeaseDeletionHelper.queueShardEndLeasesForDeletionIfNeeded(shardEndLeases, metricsScope);
             printPerWorkerLeases(inMemoryStorageView);
             success = true;

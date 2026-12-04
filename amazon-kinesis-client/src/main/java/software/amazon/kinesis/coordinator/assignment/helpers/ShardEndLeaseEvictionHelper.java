@@ -56,7 +56,11 @@ public final class ShardEndLeaseEvictionHelper {
      * throws, so the run fails before any assignment. A failure is an eviction call that threw or whose condition
      * failed. Calls that throw are failed DynamoDB calls (for example, throttling), so the lease table or this
      * leader's access to it is likely unhealthy, and the assignment writes would likely fail the same way. Condition
-     * failures (the lease's owner changed since the scan) are rare, and are counted too for simplicity.
+     * failures (the lease's owner changed since the scan) are rare, and are counted too for simplicity. During an
+     * algorithm-migration deployment, the primary version Leader and the DeployingLeader can both evict, so one can
+     * lose a race to the other and get a condition failure. Reaching the limit that way takes a reshard during the
+     * deployment and many races in one run, and the next run's scan sees those leases already unowned, so it doesn't
+     * retry them.
      *
      * <p>A lease in the middle of a graceful handoff isn't handled specially. That only happens if its shard ended
      * during the handoff. Evicting it removes only checkpointOwner, so it passes to the worker it was being handed

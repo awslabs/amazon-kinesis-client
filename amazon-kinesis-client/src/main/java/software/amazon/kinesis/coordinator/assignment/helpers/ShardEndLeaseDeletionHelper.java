@@ -44,7 +44,8 @@ import static java.util.Objects.isNull;
  * leadership term. Lives as long as the LeaseAssignmentManager, so it remembers what it queued between runs.
  *
  * <p>A lease is usually queued in more than one LeaseCleanupManager: the ShutdownTask of the worker that finished
- * the shard queues it in that worker's LeaseCleanupManager, and the leader queues it here. A worker that becomes
+ * the shard queues it in that worker's LeaseCleanupManager, and the leader queues it here. During an
+ * algorithm-migration deployment, the primary version Leader and the DeployingLeader both queue it. A worker that becomes
  * leader again also re-queues the leases still waiting from its last term, since its record of what it queued
  * starts empty. So the same lease can get more than one cleanupLease call. That's harmless: each call rereads the
  * lease, its children, and its parents from the lease table and acts only on what it reads, so a lease that's
