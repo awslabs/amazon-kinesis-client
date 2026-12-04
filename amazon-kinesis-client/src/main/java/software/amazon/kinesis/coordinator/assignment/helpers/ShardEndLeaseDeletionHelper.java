@@ -171,6 +171,15 @@ public final class ShardEndLeaseDeletionHelper {
      *       queue now.</li>
      * </ol>
      *
+     * <p>The queued keys can't claim a lease is queued when the LeaseCleanupManager no longer has it. The
+     * LeaseCleanupManager drops a queue entry only once its lease is gone from the lease table: it deleted the lease, or
+     * found it already deleted. A lease that's gone isn't in the next run's scan, so its key is dropped here too. Any
+     * other entry, including one whose cleanup threw, stays in its queue. A key can only be dropped too early, for
+     * example when a scan returns a copy of the lease from before it reached SHARD_END. Then the lease is queued again
+     * on a later run, which is the harmless duplicate described in the class Javadoc. A lease key is never reused while
+     * it's queued, because shard IDs aren't reused within a stream, and multi-stream lease keys include the stream's
+     * creation time.
+     *
      * @return the SHARD_END leases that aren't queued yet
      */
     private Collection<Lease> reconcileQueuedLeaseKeys(final List<Lease> shardEndLeases) {
