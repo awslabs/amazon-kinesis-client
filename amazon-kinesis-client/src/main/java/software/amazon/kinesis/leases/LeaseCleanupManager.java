@@ -273,7 +273,9 @@ public class LeaseCleanupManager {
                     leaseCoordinator.leaseRefresher().getLease(ShardInfo.getLeaseKey(shardInfo, parentShard));
 
             if (parentLease != null) {
-                log.warn(
+                // Debug, not warn: waiting for a parent to be deleted is normal. The leader queues every SHARD_END
+                // lease in the fleet, so during a reshard this would otherwise log for hundreds of leases each pass.
+                log.debug(
                         "Lease {} has a parent lease {} which is still present in the lease table, skipping deletion "
                                 + "for this lease.",
                         lease,
@@ -365,7 +367,10 @@ public class LeaseCleanupManager {
                                 leaseCleanupResult);
                         deletionSucceeded = true;
                     } else {
-                        log.warn(
+                        // Debug, not warn: a lease that isn't deletable yet is normal and is retried next pass. The
+                        // leader queues every SHARD_END lease in the fleet, so during a reshard this would otherwise
+                        // log for hundreds of leases each pass. Real failures are logged at error below.
+                        log.debug(
                                 "Unable to clean up lease {} for {} due to {}",
                                 leaseKey,
                                 streamIdentifier,

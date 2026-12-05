@@ -64,6 +64,7 @@ import software.amazon.kinesis.common.StreamConfig;
 import software.amazon.kinesis.common.StreamIdentifier;
 import software.amazon.kinesis.coordinator.assignment.LeaseAssignmentManager;
 import software.amazon.kinesis.coordinator.assignment.MigrationAwareLAMDataManager;
+import software.amazon.kinesis.coordinator.assignment.helpers.ShardEndLeaseDeletionHelper;
 import software.amazon.kinesis.coordinator.migration.ClientVersion;
 import software.amazon.kinesis.coordinator.migration.MigrationStateMachine;
 import software.amazon.kinesis.coordinator.migration.MigrationStateMachineImpl;
@@ -524,7 +525,12 @@ public class Scheduler implements Runnable {
                         leaseManagementConfig.leaseAssignmentIntervalMillis(),
                         streamIdCacheManager,
                         lamDataManager,
-                        segmentingHandler))
+                        segmentingHandler,
+                        new ShardEndLeaseDeletionHelper(
+                                leaseCleanupManager,
+                                cleanupLeasesUponShardCompletion,
+                                currentStreamConfigMap,
+                                shardDetectorProvider)))
                 .adaptiveLeaderDeciderCreator(() -> new MigrationAdaptiveLeaderDecider(metricsFactory))
                 .deterministicLeaderDeciderCreator(() -> new DeterministicShuffleShardSyncLeaderDecider(
                         leaseRefresher, Executors.newSingleThreadScheduledExecutor(), 1, metricsFactory))
