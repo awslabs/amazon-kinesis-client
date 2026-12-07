@@ -22,6 +22,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -99,7 +100,8 @@ public class AggregatorUtil {
         for (KinesisClientRecord r : records) {
             boolean isAggregated = true;
             long subSeqNum = 0;
-            ByteBuffer bb = r.data();
+            // Read from a duplicate so the input record's buffer is not consumed, allowing the batch to be retried.
+            ByteBuffer bb = r.data().duplicate();
 
             if (bb.remaining() >= magic.length) {
                 bb.get(magic);
@@ -188,7 +190,7 @@ public class AggregatorUtil {
                                     .append(r.sequenceNumber())
                                     .append("\n")
                                     .append("Raw data: ")
-                                    .append(javax.xml.bind.DatatypeConverter.printBase64Binary(messageData))
+                                    .append(Base64.getEncoder().encodeToString(messageData))
                                     .append("\n");
                             log.error(sb.toString(), e);
                         }
@@ -202,7 +204,6 @@ public class AggregatorUtil {
             }
 
             if (!isAggregated) {
-                bb.rewind();
                 result.add(r);
             }
         }

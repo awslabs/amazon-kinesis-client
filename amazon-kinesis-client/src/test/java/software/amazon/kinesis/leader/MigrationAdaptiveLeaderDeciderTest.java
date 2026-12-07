@@ -34,9 +34,9 @@ class MigrationAdaptiveLeaderDeciderTest {
         MockitoAnnotations.initMocks(this);
     }
 
-    private void createLeaderDecider(final LeaderDecider currentLeaderDecider) {
+    private void createLeaderDecider(final LeaderDecider primaryLeaderDecider) {
         this.migrationAdaptiveLeaderDecider = new MigrationAdaptiveLeaderDecider(new NullMetricsFactory());
-        this.migrationAdaptiveLeaderDecider.updateLeaderDecider(currentLeaderDecider);
+        this.migrationAdaptiveLeaderDecider.updateLeaderDecider(primaryLeaderDecider);
     }
 
     @Test
@@ -106,7 +106,7 @@ class MigrationAdaptiveLeaderDeciderTest {
     }
 
     @Test
-    void releaseLeadershipIfHeld_delegatesToCurrentLeaderDecider() {
+    void releaseLeadershipIfHeld_delegatesToPrimaryLeaderDecider() {
         createLeaderDecider(kcl3xLeaderDecider);
         migrationAdaptiveLeaderDecider.releaseLeadershipIfHeld();
         verify(kcl3xLeaderDecider, times(1)).releaseLeadershipIfHeld();

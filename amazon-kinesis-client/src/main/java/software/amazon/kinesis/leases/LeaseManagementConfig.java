@@ -263,6 +263,66 @@ public class LeaseManagementConfig {
     private LeaseAssignmentStrategy leaseAssignmentStrategy = LeaseAssignmentStrategy.WORKER_UTILIZATION_AWARE;
 
     /**
+     * Whether to enable fleet segmenting for lease assignment.
+     *
+     * <p>
+     * Fleet segmenting lets you change the {@link LeaseAssignmentStrategy} with a rolling deployment, without the new
+     * strategy taking over the whole fleet as soon as one updated worker becomes leader. Each worker reports a version
+     * derived from its lease assignment strategy. While the fleet runs two versions, it is split into two segments,
+     * each with its own leader:
+     * </p>
+     * <ul>
+     *     <li>The current Leader keeps assigning leases among workers on the primary version, using the current
+     *     strategy. It also assigns unassigned and expired leases.</li>
+     *     <li>A DeployingLeader, elected from the workers on the new version, balances leases among those workers only,
+     *     using the new strategy.</li>
+     * </ul>
+     * <p>
+     * Neither leader moves leases away from workers in the other segment. Once every active worker runs the new
+     * version, the DeployingLeader becomes the Leader and the fleet is one segment again. If the deployment is rolled
+     * back, the new segment empties and the current Leader keeps the fleet.
+     * </p>
+     *
+     * <p>
+     * To use it, enable this flag on every worker in one deployment, then change the {@link LeaseAssignmentStrategy}
+     * in a later deployment. The workers already in the fleet must report their version before the new strategy ships.
+     * Enabling the flag and changing the strategy in the same deployment does not segment the fleet: the new strategy
+     * takes effect on all workers when an updated worker becomes leader, as if this flag were false.
+     * </p>
+     *
+     * <p>
+     * Deployments that don't change the {@link LeaseAssignmentStrategy} keep every worker on one version, so they don't
+     * segment the fleet.
+     * </p>
+     *
+     * <p>
+     * If set to false, a new lease assignment strategy takes effect on all workers when a worker with the new strategy
+     * becomes the leader of the fleet.
+     * </p>
+     *
+     * <p>
+     * Permissions: the leader writes its version only while it holds the leader lock, as one transaction with a check
+     * on the lock item. This needs {@code dynamodb:ConditionCheckItem} on the table that holds the leader lock (the
+     * lease table, or the coordinator state table on the multi-table setup), in addition to the permissions KCL
+     * already uses.
+     * </p>
+     *
+     * <p>
+     * Single-table migration: fleet segmenting works for applications on a single lease table, and for
+     * applications on the multi-table setup that are not migrating ({@code
+     * CoordinatorConfig#migrateAllEntitiesToLeaseTable()} false, table migration status INIT or DEPLOYED). It is
+     * turned off on a worker with {@code migrateAllEntitiesToLeaseTable} set to true until the table migration is
+     * COMPLETE, and on any worker while its table migration status is PENDING. While it is off, a worker behaves as if
+     * this flag were false: do not change the {@link LeaseAssignmentStrategy} during the migration. If a migration
+     * rollback (back to {@code migrateAllEntitiesToLeaseTable} false) leaves the migration unable to reach PENDING,
+     * delete the {@code LeaderVersion} and {@code DeployingLeaderVersion} items from the lease table.
+     * </p>
+     *
+     * <p>Default value: false</p>
+     */
+    private boolean enableFleetSegmentingForLeaseAssignment = false;
+
+    /**
      * Whether to enable deletion protection on the DynamoDB lease table created by KCL. This does not update
      * already existing tables.
      *

@@ -14,12 +14,17 @@
  */
 package software.amazon.kinesis.coordinator.delegate;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
 
 import com.amazonaws.services.dynamodbv2.AmazonDynamoDBLockClientOptions;
@@ -43,6 +48,7 @@ import software.amazon.awssdk.services.dynamodb.model.ProvisionedThroughputExcee
 import software.amazon.awssdk.services.dynamodb.model.Put;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.ResourceNotFoundException;
+import software.amazon.awssdk.services.dynamodb.model.ReturnValuesOnConditionCheckFailure;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
@@ -60,6 +66,7 @@ import software.amazon.kinesis.leases.EntityType;
 import software.amazon.kinesis.leases.exceptions.DependencyException;
 import software.amazon.kinesis.leases.exceptions.InvalidStateException;
 import software.amazon.kinesis.leases.exceptions.ProvisionedThroughputException;
+import software.amazon.kinesis.segmenting.LeaderVersionState;
 
 /**
  * Data Access Object to abstract accessing {@link CoordinatorState} from
@@ -84,14 +91,19 @@ public abstract class CoordinatorStateDAODelegate {
     private final Map<String, BiFunction<String, Map<String, AttributeValue>, CoordinatorState>> deserializers =
             new HashMap<>();
 
+    /** Upper bound on how long a single coordinator-state call waits for DynamoDB. */
+    private final Duration dynamoDbRequestTimeout;
+
     public CoordinatorStateDAODelegate(
             final DynamoDbAsyncClient dynamoDbAsyncClient,
             final String tableName,
-            final String partitionKeyAttributeName) {
+            final String partitionKeyAttributeName,
+            final Duration dynamoDbRequestTimeout) {
         this.dynamoDbAsyncClient = dynamoDbAsyncClient;
         this.tableName = tableName;
         this.partitionKeyAttributeName = partitionKeyAttributeName;
-        this.dynamoDbSyncClient = createDelegateClient();
+        this.dynamoDbSyncClient = new DynamoDbAsyncToSyncClientAdapter(dynamoDbAsyncClient, dynamoDbRequestTimeout);
+        this.dynamoDbRequestTimeout = dynamoDbRequestTimeout;
         registerDeserializers();
     }
 
@@ -112,6 +124,11 @@ public abstract class CoordinatorStateDAODelegate {
         deserializers.put(
                 EntityType.TABLE_MIGRATION.getDdbValue(),
                 (key, attributes) -> TableMigrationState.deserialize(key, new HashMap<>(attributes)));
+        // Leader lock items share this entity type. deserialize returns null for them, so they fall back to the
+        // generic CoordinatorState below; only the leader version items become LeaderVersionState.
+        deserializers.put(
+                EntityType.LEADER_LOCK.getDdbValue(),
+                (key, attributes) -> LeaderVersionState.deserialize(key, attributes));
     }
 
     /**
@@ -139,10 +156,6 @@ public abstract class CoordinatorStateDAODelegate {
 
     public abstract void initialize() throws DependencyException;
 
-    private DynamoDbClient createDelegateClient() {
-        return new DynamoDbAsyncToSyncClientAdapter(dynamoDbAsyncClient);
-    }
-
     public AmazonDynamoDBLockClientOptionsBuilder getDDBLockClientOptionsBuilder() {
         return AmazonDynamoDBLockClientOptions.builder(dynamoDbSyncClient, tableName)
                 .withPartitionKeyName(partitionKeyAttributeName);
@@ -165,7 +178,7 @@ public abstract class CoordinatorStateDAODelegate {
                 ScanRequest.builder().tableName(tableName).consistentRead(true).build();
 
         try {
-            ScanResponse response = FutureUtils.unwrappingFuture(() -> dynamoDbAsyncClient.scan(request));
+            ScanResponse response = getWithTimeout(dynamoDbAsyncClient.scan(request), "scanning coordinatorState");
             final List<CoordinatorState> stateList = new ArrayList<>();
             while (Objects.nonNull(response)) {
                 log.debug("Scan response {}", response);
@@ -176,7 +189,8 @@ public abstract class CoordinatorStateDAODelegate {
                             .exclusiveStartKey(response.lastEvaluatedKey())
                             .build();
                     log.debug("Scan request {}", continuationRequest);
-                    response = FutureUtils.unwrappingFuture(() -> dynamoDbAsyncClient.scan(continuationRequest));
+                    response =
+                            getWithTimeout(dynamoDbAsyncClient.scan(continuationRequest), "scanning coordinatorState");
                 } else {
                     log.debug("Scan finished");
                     response = null;
@@ -221,7 +235,8 @@ public abstract class CoordinatorStateDAODelegate {
                 .build();
 
         try {
-            ScanResponse response = FutureUtils.unwrappingFuture(() -> dynamoDbAsyncClient.scan(scanRequest));
+            ScanResponse response = getWithTimeout(
+                    dynamoDbAsyncClient.scan(scanRequest), "scanning coordinatorState of type " + entityType);
             final List<CoordinatorState> stateList = new ArrayList<>();
 
             while (Objects.nonNull(response)) {
@@ -233,7 +248,8 @@ public abstract class CoordinatorStateDAODelegate {
                             .exclusiveStartKey(response.lastEvaluatedKey())
                             .build();
                     log.debug("Scan request {}", continuationRequest);
-                    response = FutureUtils.unwrappingFuture(() -> dynamoDbAsyncClient.scan(continuationRequest));
+                    response =
+                            getWithTimeout(dynamoDbAsyncClient.scan(continuationRequest), "scanning coordinatorState");
                 } else {
                     log.debug("Scan finished");
                     response = null;
@@ -273,7 +289,7 @@ public abstract class CoordinatorStateDAODelegate {
                 .build();
 
         try {
-            FutureUtils.unwrappingFuture(() -> dynamoDbAsyncClient.putItem(request));
+            getWithTimeout(dynamoDbAsyncClient.putItem(request), "creating coordinatorState " + state.getKey());
         } catch (final ConditionalCheckFailedException e) {
             log.info("Not creating coordinator state because the key already exists");
             return false;
@@ -314,7 +330,8 @@ public abstract class CoordinatorStateDAODelegate {
                 .build();
 
         try {
-            final GetItemResponse result = FutureUtils.unwrappingFuture(() -> dynamoDbAsyncClient.getItem(request));
+            final GetItemResponse result =
+                    getWithTimeout(dynamoDbAsyncClient.getItem(request), "getting coordinatorState " + key);
 
             final Map<String, AttributeValue> dynamoRecord = result.item();
             if (CollectionUtils.isNullOrEmpty(dynamoRecord)) {
@@ -353,7 +370,7 @@ public abstract class CoordinatorStateDAODelegate {
                 .key(getCoordinatorStateKey(key))
                 .build();
         try {
-            FutureUtils.unwrappingFuture(() -> dynamoDbAsyncClient.deleteItem(request));
+            getWithTimeout(dynamoDbAsyncClient.deleteItem(request), "deleting coordinatorState " + key);
         } catch (final ProvisionedThroughputExceededException e) {
             log.warn(
                     "Provisioned throughput on {} has exceeded. It is recommended to increase the IOPs"
@@ -395,7 +412,7 @@ public abstract class CoordinatorStateDAODelegate {
                 .build();
 
         try {
-            FutureUtils.unwrappingFuture(() -> dynamoDbAsyncClient.updateItem(request));
+            getWithTimeout(dynamoDbAsyncClient.updateItem(request), "updating coordinatorState " + state.getKey());
         } catch (final ConditionalCheckFailedException e) {
             log.debug("CoordinatorState update {} failed because conditions were not met", state);
             return false;
@@ -415,6 +432,66 @@ public abstract class CoordinatorStateDAODelegate {
 
         log.info("Coordinator state updated {}", state);
         return true;
+    }
+
+    /**
+     * Sets {@code updates} on the item {@code key} only if the item exists and each attribute in {@code expected} has
+     * the given value. If the condition fails, DynamoDB returns the item as it was
+     * ({@code ReturnValuesOnConditionCheckFailure} {@code ALL_OLD}), so the caller can see why without a second read.
+     *
+     * @return empty if the item was updated; otherwise the item's attributes when the condition failed, or an empty
+     *     map if the item doesn't exist
+     * @throws InvalidStateException if table does not exist
+     * @throws ProvisionedThroughputException if DynamoDB update fails due to lack of capacity
+     * @throws DependencyException if DynamoDB update fails in an unexpected way
+     */
+    public Optional<Map<String, AttributeValue>> updateAttributesIfMatch(
+            @NonNull final String key,
+            @NonNull final Map<String, AttributeValue> updates,
+            @NonNull final Map<String, AttributeValue> expected)
+            throws DependencyException, InvalidStateException, ProvisionedThroughputException {
+        final Map<String, String> names = new HashMap<>();
+        final Map<String, AttributeValue> values = new HashMap<>();
+        names.put("#pk", partitionKeyAttributeName);
+        final List<String> sets = new ArrayList<>();
+        int i = 0;
+        for (final Map.Entry<String, AttributeValue> update : updates.entrySet()) {
+            names.put("#u" + i, update.getKey());
+            values.put(":u" + i, update.getValue());
+            sets.add("#u" + i + " = :u" + i);
+            i++;
+        }
+        final List<String> conditions = new ArrayList<>();
+        conditions.add("attribute_exists(#pk)");
+        i = 0;
+        for (final Map.Entry<String, AttributeValue> expectation : expected.entrySet()) {
+            names.put("#e" + i, expectation.getKey());
+            values.put(":e" + i, expectation.getValue());
+            conditions.add("#e" + i + " = :e" + i);
+            i++;
+        }
+        final UpdateItemRequest request = UpdateItemRequest.builder()
+                .tableName(tableName)
+                .key(Collections.singletonMap(partitionKeyAttributeName, AttributeValue.fromS(key)))
+                .updateExpression("SET " + String.join(", ", sets))
+                .conditionExpression(String.join(" AND ", conditions))
+                .expressionAttributeNames(names)
+                .expressionAttributeValues(values)
+                .returnValuesOnConditionCheckFailure(ReturnValuesOnConditionCheckFailure.ALL_OLD)
+                .build();
+        try {
+            getWithTimeout(dynamoDbAsyncClient.updateItem(request), "updating attributes of coordinatorState " + key);
+            return Optional.empty();
+        } catch (final ConditionalCheckFailedException e) {
+            return Optional.of(e.hasItem() ? e.item() : Collections.emptyMap());
+        } catch (final ProvisionedThroughputExceededException e) {
+            throw new ProvisionedThroughputException(e);
+        } catch (final ResourceNotFoundException e) {
+            throw new InvalidStateException(String.format(
+                    "Cannot update coordinatorState for key %s, because table %s does not exist", key, tableName));
+        } catch (final DynamoDbException e) {
+            throw new DependencyException(e);
+        }
     }
 
     private Map<String, AttributeValue> getCoordinatorStateKey(@NonNull final String key) {
@@ -447,8 +524,41 @@ public abstract class CoordinatorStateDAODelegate {
         // Fallback: generic CoordinatorState for unknown entity types (e.g., Leader lock)
         final CoordinatorState c =
                 CoordinatorState.builder().key(keyValue).attributes(attributes).build();
-        log.info("Retrieved generic coordinatorState {} attributes {}", c, attributes);
+        log.debug("Retrieved generic coordinatorState {} attributes {}", c, attributes);
         return c;
+    }
+
+    /**
+     * Waits for a DynamoDB call for at most the configured DynamoDB request timeout, cancelling the call if it
+     * doesn't finish in time. Coordinator-state calls run on the leader decider, the migration monitors and the
+     * worker heartbeat, so an unbounded wait would stall them all behind one slow call.
+     *
+     * <p>Like {@link FutureUtils#unwrappingFuture}, an SDK exception from the call is rethrown as-is, so callers can
+     * keep mapping {@code ConditionalCheckFailedException}, {@code ResourceNotFoundException} and the rest.</p>
+     *
+     * @param future the in-flight DynamoDB call
+     * @param operation what the call does, for the timeout message, e.g. "getting coordinatorState Leader"
+     * @return the call's response
+     * @throws DependencyException if the call times out, the thread is interrupted, or the call fails with a
+     *     checked exception
+     */
+    protected <T> T getWithTimeout(final CompletableFuture<T> future, final String operation)
+            throws DependencyException {
+        try {
+            return FutureUtils.resolveOrCancelFuture(future, dynamoDbRequestTimeout);
+        } catch (final ExecutionException e) {
+            // Rethrow the SDK exception so the caller's existing catch blocks map it as before.
+            if (e.getCause() instanceof RuntimeException) {
+                throw (RuntimeException) e.getCause();
+            }
+            throw new DependencyException(e.getCause());
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new DependencyException(e);
+        } catch (final TimeoutException e) {
+            throw new DependencyException(
+                    String.format("Timed out after %s %s in %s", dynamoDbRequestTimeout, operation, tableName), e);
+        }
     }
 
     private Map<String, AttributeValue> toDynamoRecord(final CoordinatorState state) {
