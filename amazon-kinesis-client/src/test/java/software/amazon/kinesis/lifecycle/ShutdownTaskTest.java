@@ -66,7 +66,6 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.eq;
-import static org.mockito.Mockito.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -200,13 +199,14 @@ public class ShutdownTaskTest {
 
     /**
      * At shard end, a worker that can renew more leases takes the child shards' leases itself: they are created with
-     * the parent lease's owner and added to its renewer.
+     * the parent lease's owner and added to its renewer, capped at maxLeasesForWorker.
      */
     @Test
     public final void testShardEnd_childLeasesAssignedToParentOwner() throws Exception {
         final LeaseRenewer leaseRenewer = mock(LeaseRenewer.class);
         when(leaseCoordinator.leaseRenewer()).thenReturn(leaseRenewer);
-        when(leaseRenewer.getCurrentLeaseCount()).thenReturn(MAX_LEASES_FOR_WORKER - 2);
+        when(leaseRenewer.addLeasesToRenew(Matchers.any(), eq(MAX_LEASES_FOR_WORKER)))
+                .thenReturn(Collections.emptyList());
         when(leaseRefresher.createLeaseIfNotExists(Matchers.any(Lease.class))).thenReturn(true);
 
         final TaskResult result = task.call();
@@ -215,24 +215,62 @@ public class ShutdownTaskTest {
         verify(hierarchicalShardSyncer, times(2))
                 .createLeaseForChildShard(Matchers.any(ChildShard.class), eq(STREAM_IDENTIFIER), eq(LEASE_OWNER));
         final ArgumentCaptor<Collection<Lease>> renewed = ArgumentCaptor.forClass(Collection.class);
-        verify(leaseRenewer).addLeasesToRenew(renewed.capture());
+        verify(leaseRenewer).addLeasesToRenew(renewed.capture(), eq(MAX_LEASES_FOR_WORKER));
         assertEquals(2, renewed.getValue().size());
+        verify(leaseRefresher, never()).evictLease(Matchers.any(Lease.class));
     }
 
-    /** A worker that would go over maxLeasesForWorker leaves the child shards' leases unassigned. */
+    /** Child leases the renewer won't take (the worker is at maxLeasesForWorker) are released for the leader. */
     @Test
-    public final void testShardEnd_atMaxLeases_childLeasesUnassigned() throws Exception {
+    public final void testShardEnd_atMaxLeases_childLeasesReleased() throws Exception {
         final LeaseRenewer leaseRenewer = mock(LeaseRenewer.class);
         when(leaseCoordinator.leaseRenewer()).thenReturn(leaseRenewer);
-        when(leaseRenewer.getCurrentLeaseCount()).thenReturn(MAX_LEASES_FOR_WORKER - 1);
+        when(leaseRenewer.addLeasesToRenew(Matchers.any(), eq(MAX_LEASES_FOR_WORKER)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
         when(leaseRefresher.createLeaseIfNotExists(Matchers.any(Lease.class))).thenReturn(true);
+        when(leaseRefresher.evictLease(Matchers.any(Lease.class))).thenReturn(true);
 
         final TaskResult result = task.call();
 
         assertNull(result.getException());
-        verify(hierarchicalShardSyncer, times(2))
-                .createLeaseForChildShard(Matchers.any(ChildShard.class), eq(STREAM_IDENTIFIER), isNull());
-        verify(leaseRenewer, never()).addLeasesToRenew(Matchers.any());
+        verify(leaseRefresher, times(2)).evictLease(Matchers.any(Lease.class));
+        verify(leaseCleanupManager).enqueueForDeletion(any(LeasePendingDeletion.class));
+    }
+
+    /** With room for only one more lease, one child lease is renewed and the other is released. */
+    @Test
+    public final void testShardEnd_roomForOneChildLease_otherReleased() throws Exception {
+        final LeaseRenewer leaseRenewer = mock(LeaseRenewer.class);
+        when(leaseCoordinator.leaseRenewer()).thenReturn(leaseRenewer);
+        when(leaseRenewer.addLeasesToRenew(Matchers.any(), eq(MAX_LEASES_FOR_WORKER)))
+                .thenAnswer(invocation -> {
+                    final Collection<Lease> leases = invocation.getArgument(0);
+                    return Collections.singletonList(leases.iterator().next());
+                });
+        when(leaseRefresher.createLeaseIfNotExists(Matchers.any(Lease.class))).thenReturn(true);
+        when(leaseRefresher.evictLease(Matchers.any(Lease.class))).thenReturn(true);
+
+        final TaskResult result = task.call();
+
+        assertNull(result.getException());
+        verify(leaseRefresher, times(1)).evictLease(Matchers.any(Lease.class));
+    }
+
+    /** A failed release doesn't fail shard end: the lease expires and is reassigned. */
+    @Test
+    public final void testShardEnd_releaseFails_shardEndStillSucceeds() throws Exception {
+        final LeaseRenewer leaseRenewer = mock(LeaseRenewer.class);
+        when(leaseCoordinator.leaseRenewer()).thenReturn(leaseRenewer);
+        when(leaseRenewer.addLeasesToRenew(Matchers.any(), eq(MAX_LEASES_FOR_WORKER)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        when(leaseRefresher.createLeaseIfNotExists(Matchers.any(Lease.class))).thenReturn(true);
+        when(leaseRefresher.evictLease(Matchers.any(Lease.class))).thenThrow(new DependencyException(new Exception()));
+
+        final TaskResult result = task.call();
+
+        assertNull(result.getException());
+        verify(leaseRefresher, times(2)).evictLease(Matchers.any(Lease.class));
+        verify(leaseCleanupManager).enqueueForDeletion(any(LeasePendingDeletion.class));
     }
 
     /** A child lease another worker created first isn't added to this worker's renewer. */
@@ -245,6 +283,7 @@ public class ShutdownTaskTest {
         final TaskResult result = task.call();
 
         assertNull(result.getException());
+        verify(leaseRenewer, never()).addLeasesToRenew(Matchers.any(), Matchers.anyInt());
         verify(leaseRenewer, never()).addLeasesToRenew(Matchers.any());
     }
 

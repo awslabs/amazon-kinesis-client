@@ -14,7 +14,9 @@
  */
 package software.amazon.kinesis.leases;
 
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -68,6 +70,37 @@ public interface LeaseRenewer {
     void addLeasesToRenew(Collection<Lease> newLeases);
 
     /**
+     * Adds leases to this LeaseRenewer's set of currently held leases, but only while the worker holds fewer than
+     * {@code maxLeases}. Leases are added in iteration order until the limit is reached; the rest aren't added. Leases
+     * that {@link #addLeasesToRenew(Collection)} would ignore aren't added either.
+     *
+     * <p>The count includes held leases that have expired but haven't been dropped yet, so the limit is never
+     * exceeded. Implementations should count and add atomically, so that concurrent callers can't push the worker past
+     * {@code maxLeases}. This default implementation doesn't: it counts with {@link #getCurrentlyHeldLeases()} and then
+     * adds.</p>
+     *
+     * @param newLeases new leases, with lastRenewalNanos set as for {@link #addLeasesToRenew(Collection)}
+     * @param maxLeases most leases this worker may hold after the call
+     * @return the leases that weren't added; empty if all were added
+     */
+    default Collection<Lease> addLeasesToRenew(Collection<Lease> newLeases, int maxLeases) {
+        final int room = Math.max(0, maxLeases - getCurrentlyHeldLeases().size());
+        final List<Lease> accepted = new ArrayList<>();
+        final List<Lease> rejected = new ArrayList<>();
+        for (Lease lease : newLeases) {
+            if (accepted.size() < room && lease.lastCounterIncrementNanos() != null) {
+                accepted.add(lease);
+            } else {
+                rejected.add(lease);
+            }
+        }
+        if (!accepted.isEmpty()) {
+            addLeasesToRenew(accepted);
+        }
+        return rejected;
+    }
+
+    /**
      * Clears this LeaseRenewer's set of currently held leases.
      */
     void clearCurrentlyHeldLeases();
@@ -98,12 +131,4 @@ public interface LeaseRenewer {
      */
     boolean updateLease(Lease lease, UUID concurrencyToken, String operation, String singleStreamShardId)
             throws DependencyException, InvalidStateException, ProvisionedThroughputException;
-
-    /**
-     * @return the number of leases this worker currently holds. Unlike {@link #getCurrentlyHeldLeases()}, this doesn't
-     *     copy the leases.
-     */
-    default int getCurrentLeaseCount() {
-        return getCurrentlyHeldLeases().size();
-    }
 }

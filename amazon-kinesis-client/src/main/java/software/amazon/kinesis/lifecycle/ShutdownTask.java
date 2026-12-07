@@ -15,6 +15,7 @@
 package software.amazon.kinesis.lifecycle;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -297,10 +298,10 @@ public class ShutdownTask implements ConsumerTask {
     }
 
     /**
-     * Creates the leases for the child shards that don't have one yet. If this worker can renew them and would stay
-     * within {@link #maxLeasesForWorker}, the new leases are owned by the parent lease's owner (this worker) and added
-     * to its renewer, so the children are processed right away by the worker that finished the parent, instead of
-     * waiting to be assigned or taken.
+     * Creates the leases for the child shards that don't have one yet. If this worker can renew them, the new leases
+     * are owned by the parent lease's owner (this worker) and added to its renewer, so the children are processed right
+     * away by the worker that finished the parent, instead of waiting to be assigned or taken. Child leases that would
+     * take this worker past {@link #maxLeasesForWorker} are released instead, for the leader to assign.
      */
     private void createLeasesForChildShardsIfNotExist(MetricsScope scope, Lease parentLease)
             throws DependencyException, InvalidStateException, ProvisionedThroughputException {
@@ -340,8 +341,7 @@ public class ShutdownTask implements ConsumerTask {
         }
 
         final LeaseRenewer leaseRenewer = leaseCoordinator.leaseRenewer();
-        final String childLeaseOwner =
-                canAssignChildLeasesToParentOwner(leaseRenewer) ? parentLease.leaseOwner() : null;
+        final String childLeaseOwner = leaseRenewer != null ? parentLease.leaseOwner() : null;
         final List<Lease> childLeasesToRenew = new ArrayList<>();
         for (ChildShard childShard : childShards) {
             final String leaseKey = ShardInfo.getLeaseKey(shardInfo, childShard.shardId());
@@ -379,15 +379,55 @@ public class ShutdownTask implements ConsumerTask {
             }
         }
         if (!childLeasesToRenew.isEmpty()) {
-            leaseRenewer.addLeasesToRenew(childLeasesToRenew);
+            // The renewer counts and adds in one step, so concurrent shard ends can't push this worker past
+            // maxLeasesForWorker. Leases it doesn't take are released so the leader can assign them right away.
+            final Collection<Lease> rejected = leaseRenewer.addLeasesToRenew(childLeasesToRenew, maxLeasesForWorker);
             MetricsUtil.addCount(
-                    scope, "ChildLeasesAssignedToParentOwner", childLeasesToRenew.size(), MetricsLevel.SUMMARY);
+                    scope,
+                    "ChildLeasesAssignedToParentOwner",
+                    childLeasesToRenew.size() - rejected.size(),
+                    MetricsLevel.SUMMARY);
+            if (!rejected.isEmpty()) {
+                releaseChildLeases(scope, leaseRefresher, rejected);
+            }
         }
     }
 
-    private boolean canAssignChildLeasesToParentOwner(final LeaseRenewer leaseRenewer) {
-        return leaseRenewer != null
-                && (long) leaseRenewer.getCurrentLeaseCount() + childShards.size() <= maxLeasesForWorker;
+    /**
+     * Releases child leases this worker created as their owner but can't renew (it would go over
+     * {@link #maxLeasesForWorker}), so they're unassigned and the leader can assign them. If a release fails, the lease
+     * stays owned by this worker without being renewed, and is reassigned once it expires.
+     */
+    private void releaseChildLeases(MetricsScope scope, LeaseRefresher leaseRefresher, Collection<Lease> leases) {
+        int released = 0;
+        for (Lease lease : leases) {
+            try {
+                if (leaseRefresher.evictLease(lease)) {
+                    released++;
+                } else {
+                    log.warn(
+                            "{} - Shard {}: could not release child shard lease {}; it is reassigned once it expires",
+                            shardDetector.streamIdentifier(),
+                            shardInfo.shardId(),
+                            lease.leaseKey());
+                }
+            } catch (DependencyException | InvalidStateException | ProvisionedThroughputException e) {
+                log.warn(
+                        "{} - Shard {}: failed to release child shard lease {}; it is reassigned once it expires",
+                        shardDetector.streamIdentifier(),
+                        shardInfo.shardId(),
+                        lease.leaseKey(),
+                        e);
+            }
+        }
+        log.info(
+                "{} - Shard {}: at maxLeasesForWorker ({}); released {} of {} child shard leases for assignment",
+                shardDetector.streamIdentifier(),
+                shardInfo.shardId(),
+                maxLeasesForWorker,
+                released,
+                leases.size());
+        MetricsUtil.addCount(scope, "ChildLeasesReleasedAtMaxLeases", released, MetricsLevel.SUMMARY);
     }
 
     /**
