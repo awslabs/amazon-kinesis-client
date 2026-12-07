@@ -483,6 +483,36 @@ public class SchedulerTest {
         verify(streamIdCacheManager, never()).removeStreamId(stream4); // Has 1 active shard
     }
 
+    /**
+     * The Scheduler hands its lease table snapshot to the lease management factory and creates shard sync task
+     * managers through the four-argument createShardSyncTaskManager, so factories that override that method with
+     * their own shard syncer keep being used.
+     */
+    @Test
+    public final void testSchedulerGivesSnapshotToFactoryAndUsesItsShardSyncTaskManager() {
+        final LeaseManagementFactory factory = spy(new TestKinesisLeaseManagementFactory(false, false));
+        leaseManagementConfig = new LeaseManagementConfig(
+                        tableName, applicationName, dynamoDBClient, kinesisClient, workerIdentifier)
+                .leaseManagementFactory(factory);
+        scheduler = new Scheduler(
+                checkpointConfig,
+                coordinatorConfig,
+                leaseManagementConfig,
+                lifecycleConfig,
+                metricsConfig,
+                processorConfig,
+                retrievalConfig);
+
+        verify(factory).setLeaseTableSnapshotProvider(same(scheduler.leaseTableSnapshotProvider()));
+
+        final StreamConfig streamConfig =
+                scheduler.currentStreamConfigMap().values().iterator().next();
+        scheduler.shardSyncTaskManagerProvider().apply(streamConfig);
+
+        verify(factory, atLeast(1))
+                .createShardSyncTaskManager(any(), same(streamConfig), any(DeletedStreamListProvider.class), any());
+    }
+
     @Test
     public final void testInitializationFailureWithRetries() throws Exception {
         doNothing().when(leaseCoordinator).initialize();

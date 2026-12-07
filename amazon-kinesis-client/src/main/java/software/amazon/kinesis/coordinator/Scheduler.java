@@ -364,6 +364,9 @@ public class Scheduler implements Runnable {
         this.leaseRefresher = this.leaseCoordinator.leaseRefresher();
         this.leaseTableSnapshotProvider = new LeaseTableSnapshotProvider(
                 leaseRefresher, isMultiStreamMode, LeaseTableSnapshotProvider.DEFAULT_TTL, metricsFactory);
+        // Hand the snapshot to the factory instead of passing it to createShardSyncTaskManager, so that factories
+        // which override createShardSyncTaskManager with their own shard syncer keep being called.
+        leaseManagementFactory.setLeaseTableSnapshotProvider(leaseTableSnapshotProvider);
 
         this.leaseAssignmentModeProvider = new MigrationAdaptiveLeaseAssignmentModeProvider();
 
@@ -421,11 +424,7 @@ public class Scheduler implements Runnable {
         this.diagnosticEventHandler = new DiagnosticEventLogger();
         this.deletedStreamListProvider = new DeletedStreamListProvider();
         this.shardSyncTaskManagerProvider = streamConfig -> leaseManagementFactory.createShardSyncTaskManager(
-                this.metricsFactory,
-                streamConfig,
-                this.deletedStreamListProvider,
-                this.streamInfoManager,
-                this.leaseTableSnapshotProvider);
+                this.metricsFactory, streamConfig, this.deletedStreamListProvider, this.streamInfoManager);
         this.shardPrioritization = this.coordinatorConfig.shardPrioritization();
         this.cleanupLeasesUponShardCompletion = this.leaseManagementConfig.cleanupLeasesUponShardCompletion();
         this.skipShardSyncAtWorkerInitializationIfLeasesExist =

@@ -24,8 +24,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Function;
 
+import lombok.AccessLevel;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
+import lombok.Getter;
 import lombok.NonNull;
+import lombok.ToString;
 import lombok.extern.slf4j.Slf4j;
 import org.jetbrains.annotations.NotNull;
 import software.amazon.awssdk.services.dynamodb.DynamoDbAsyncClient;
@@ -118,6 +122,15 @@ public class DynamoDBLeaseManagementFactory implements LeaseManagementFactory {
     private final LeaseManagementConfig.GracefulLeaseHandoffConfig gracefulLeaseHandoffConfig;
     private final long leaseAssignmentIntervalMillis;
     private final int leaseTableScanTotalSegments;
+
+    /**
+     * Shared lease table snapshot for the shard syncers this factory creates, or null to have them scan the lease
+     * table. Set by the Scheduler through {@link #setLeaseTableSnapshotProvider}.
+     */
+    @Getter(AccessLevel.NONE)
+    @EqualsAndHashCode.Exclude
+    @ToString.Exclude
+    private volatile LeaseTableSnapshotProvider leaseTableSnapshotProvider;
 
     @Deprecated
     public DynamoDBLeaseManagementFactory(
@@ -309,17 +322,6 @@ public class DynamoDBLeaseManagementFactory implements LeaseManagementFactory {
             StreamConfig streamConfig,
             DeletedStreamListProvider deletedStreamListProvider,
             StreamInfoManager streamInfoManager) {
-        return createShardSyncTaskManager(
-                metricsFactory, streamConfig, deletedStreamListProvider, streamInfoManager, null);
-    }
-
-    @Override
-    public ShardSyncTaskManager createShardSyncTaskManager(
-            MetricsFactory metricsFactory,
-            StreamConfig streamConfig,
-            DeletedStreamListProvider deletedStreamListProvider,
-            StreamInfoManager streamInfoManager,
-            LeaseTableSnapshotProvider leaseTableSnapshotProvider) {
         return new ShardSyncTaskManager(
                 this.createShardDetector(streamConfig),
                 this.createLeaseRefresher(),
@@ -335,6 +337,11 @@ public class DynamoDBLeaseManagementFactory implements LeaseManagementFactory {
                         streamInfoManager,
                         leaseTableSnapshotProvider),
                 metricsFactory);
+    }
+
+    @Override
+    public void setLeaseTableSnapshotProvider(final LeaseTableSnapshotProvider leaseTableSnapshotProvider) {
+        this.leaseTableSnapshotProvider = leaseTableSnapshotProvider;
     }
 
     @Override
