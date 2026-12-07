@@ -33,7 +33,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import lombok.Getter;
@@ -59,6 +61,7 @@ import software.amazon.kinesis.metrics.MetricsLevel;
 import software.amazon.kinesis.metrics.MetricsScope;
 import software.amazon.kinesis.metrics.MetricsUtil;
 import software.amazon.kinesis.metrics.NullMetricsScope;
+import software.amazon.kinesis.segmenting.FleetSegmentingHandler;
 import software.amazon.kinesis.worker.metricstats.WorkerMetricStats;
 
 import static java.util.Objects.isNull;
@@ -89,6 +92,12 @@ public final class LeaseAssignmentManager {
             Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors());
 
     private static final String METRICS_LEASE_ASSIGNMENT_MANAGER = "LeaseAssignmentManager";
+    // Fleet segmenting metrics, emitted only while segmenting is active.
+    static final String METRIC_NUM_WORKERS_ON_PRIMARY_VERSION = "NumWorkersOnPrimaryVersion";
+    static final String METRIC_NUM_WORKERS_ON_DEPLOYING_VERSION = "NumWorkersOnDeployingVersion";
+    static final String METRIC_NUM_LEASE_REASSIGNMENTS_PRIMARY_VERSION = "NumOfLeaseReassignmentsPrimaryVersion";
+    static final String METRIC_DEPLOYING_LEADER_RUNS_SKIPPED = "DeployingLeaderRunsSkipped";
+    static final String METRIC_NUM_LEASE_REASSIGNMENTS_DEPLOYING_VERSION = "NumOfLeaseReassignmentsDeployingVersion";
     private static final String METRICS_INCOMPLETE_EXPIRED_LEASES_ASSIGNMENT =
             "LeaseAssignmentManager.IncompleteExpiredLeasesAssignment";
 
@@ -107,6 +116,7 @@ public final class LeaseAssignmentManager {
     private final long leaseAssignmentIntervalMillis;
     private final StreamIdCacheManager streamIdCacheManager;
     private final LAMDataManager lamDataManager;
+    private final FleetSegmentingHandler segmentingHandler;
 
     /**
      * Lease snapshot class to reduce memory usage by only containing attributes
@@ -177,7 +187,14 @@ public final class LeaseAssignmentManager {
 
             // If the current worker is not leader, then do nothing as assignment is executed on leader.
             if (!leaderDecider.isLeader(currentWorkerId)) {
-                log.info("Current worker {} is not a leader, ignore", currentWorkerId);
+                if (this.tookOverLeadershipInThisRun) {
+                    // A worker that loses leadership usually takes on more leases and needs the heap. The leader
+                    // state is never read again until it is rebuilt on re-election, so release it now.
+                    log.info("Worker {} lost leadership, clearing in-memory leader state.", currentWorkerId);
+                    clearLeaderState();
+                } else {
+                    log.info("Current worker {} is not a leader, ignore", currentWorkerId);
+                }
                 this.tookOverLeadershipInThisRun = false;
                 success = true;
                 return;
@@ -187,7 +204,7 @@ public final class LeaseAssignmentManager {
                 // This means that there was leader change, perform cleanup of state as this is leader switch.
                 this.tookOverLeadershipInThisRun = true;
                 this.lamRunCounter = 0;
-                prepareAfterLeaderSwitch();
+                clearLeaderState();
             }
             log.info("Current worker {} is a leader, performing assignment", currentWorkerId);
 
@@ -195,9 +212,38 @@ public final class LeaseAssignmentManager {
 
             final long loadStartTime = System.currentTimeMillis();
             inMemoryStorageView.loadInMemoryStorageView(metricsScope);
+            segmentingHandler.setAllActiveWorkersOnThisVersion(
+                    inMemoryStorageView.getActiveWorkerMetrics(), inMemoryStorageView.getWorkersOnVersionHash());
             MetricsUtil.addLatency(metricsScope, "LeaseAndWorkerMetricsLoad", loadStartTime, MetricsLevel.DETAILED);
 
+            // A DeployingLeader whose segment is the whole active fleet has nothing of its own to balance: the
+            // current Leader balances the same workers. Running anyway has two leaders moving the same leases, e.g.
+            // at the end of a rollforward, when this worker took DeployingLeader before the new Leader's version
+            // write landed. This worker doesn't move to Leader right away: FleetSegmentingHandler waits until two
+            // assignment runs more than the worker version expiry apart (60 s by default) both find every active
+            // worker on this version (isAllOnVersionConfirmed()), then moves at the next key re-evaluation.
+            if (segmentingHandler.isEnabled()
+                    && !inMemoryStorageView.isPrimaryVersionLeader()
+                    && segmentingHandler.isAllActiveWorkersOnThisVersion()) {
+                log.info(
+                        "DeployingLeader {}: every active worker is on its version; skipping assignment this run.",
+                        currentWorkerId);
+                metricsScope.addData(METRIC_DEPLOYING_LEADER_RUNS_SKIPPED, 1, StandardUnit.COUNT, MetricsLevel.SUMMARY);
+                success = true;
+                return;
+            }
+
             publishLeaseAndWorkerCountMetrics(metricsScope, inMemoryStorageView);
+            // Which role this run is for, so DeployingLeader runs can be told apart from current Leader runs, and how
+            // the active fleet splits between the two versions.
+            if (segmentingHandler.isEnabled()) {
+                metricsScope.addData(
+                        inMemoryStorageView.isPrimaryVersionLeader() ? "PrimaryLeaderRuns" : "DeployingLeaderRuns",
+                        1,
+                        StandardUnit.COUNT,
+                        MetricsLevel.SUMMARY);
+                publishWorkersPerVersionMetrics(metricsScope, inMemoryStorageView);
+            }
 
             final LeaseAssignmentDecider leaseAssignmentDecider = getLeaseAssignmentDecider(inMemoryStorageView);
 
@@ -222,35 +268,54 @@ public final class LeaseAssignmentManager {
                     "ExpiredLeases", expiredOrUnAssignedLeases.size(), StandardUnit.COUNT, MetricsLevel.SUMMARY);
 
             final long expiredAndUnassignedLeaseAssignmentStartTime = System.currentTimeMillis();
-            leaseAssignmentDecider.assignExpiredOrUnassignedLeases(expiredOrUnAssignedLeases);
-            MetricsUtil.addLatency(
-                    metricsScope,
-                    "AssignExpiredOrUnassignedLeases",
-                    expiredAndUnassignedLeaseAssignmentStartTime,
-                    MetricsLevel.DETAILED);
 
-            if (!expiredOrUnAssignedLeases.isEmpty()) {
-                // When expiredOrUnAssignedLeases is not empty, that means
-                // that we were not able to assign all expired or unassigned leases and hit the maxThroughput
-                // per worker for all workers.
-                log.warn("Not able to assign all expiredOrUnAssignedLeases");
-                metricsScope.addData(
-                        "LeaseSpillover", expiredOrUnAssignedLeases.size(), StandardUnit.COUNT, MetricsLevel.SUMMARY);
+            if (inMemoryStorageView.isPrimaryVersionLeader()) {
+                leaseAssignmentDecider.assignExpiredOrUnassignedLeases(expiredOrUnAssignedLeases);
+                MetricsUtil.addLatency(
+                        metricsScope,
+                        "AssignExpiredOrUnassignedLeases",
+                        expiredAndUnassignedLeaseAssignmentStartTime,
+                        MetricsLevel.DETAILED);
+
+                if (!expiredOrUnAssignedLeases.isEmpty()) {
+                    // When expiredOrUnAssignedLeases is not empty, that means
+                    // that we were not able to assign all expired or unassigned leases and hit the maxThroughput
+                    // per worker for all workers.
+                    log.warn("Not able to assign all expiredOrUnAssignedLeases");
+                    metricsScope.addData(
+                            "LeaseSpillover",
+                            expiredOrUnAssignedLeases.size(),
+                            StandardUnit.COUNT,
+                            MetricsLevel.SUMMARY);
+                }
+            } else {
+                log.info("Leader {} is on deploying version. Ignoring unassigned/expired leases", currentWorkerId);
             }
 
             if (shouldRunVarianceBalancing()) {
                 final long balanceWorkerVarianceStartTime = System.currentTimeMillis();
                 final int totalNewAssignmentBeforeWorkerVarianceBalancing =
                         inMemoryStorageView.leaseToNewAssignedWorkerMap.size();
+                log.info(
+                        "Running balanceWorkerVariance. isPrimaryVersionLeader=[{}] versionHash=[{}]",
+                        inMemoryStorageView.isPrimaryVersionLeader(),
+                        segmentingHandler.getVersionHash());
                 leaseAssignmentDecider.balanceWorkerVariance();
                 MetricsUtil.addLatency(
                         metricsScope, "BalanceWorkerVariance", balanceWorkerVarianceStartTime, MetricsLevel.DETAILED);
+                final int reassignments = inMemoryStorageView.leaseToNewAssignedWorkerMap.size()
+                        - totalNewAssignmentBeforeWorkerVarianceBalancing;
                 metricsScope.addData(
-                        "NumOfLeasesReassignment",
-                        inMemoryStorageView.leaseToNewAssignedWorkerMap.size()
-                                - totalNewAssignmentBeforeWorkerVarianceBalancing,
-                        StandardUnit.COUNT,
-                        MetricsLevel.SUMMARY);
+                        "NumOfLeasesReassignment", reassignments, StandardUnit.COUNT, MetricsLevel.SUMMARY);
+                if (segmentingHandler.isEnabled()) {
+                    metricsScope.addData(
+                            inMemoryStorageView.isPrimaryVersionLeader()
+                                    ? METRIC_NUM_LEASE_REASSIGNMENTS_PRIMARY_VERSION
+                                    : METRIC_NUM_LEASE_REASSIGNMENTS_DEPLOYING_VERSION,
+                            reassignments,
+                            StandardUnit.COUNT,
+                            MetricsLevel.SUMMARY);
+                }
             }
 
             if (inMemoryStorageView.leaseToNewAssignedWorkerMap.isEmpty()) {
@@ -393,6 +458,26 @@ public final class LeaseAssignmentManager {
         return response;
     }
 
+    /**
+     * Publishes the number of active workers on this leader's version, so each leader reports only its own segment
+     * and nothing is published twice. The current leader publishes NumWorkersOnPrimaryVersion: workers on its hash
+     * plus workers with no or a stale hash (old or rolled-back code). The deploying leader publishes
+     * NumWorkersOnDeployingVersion: workers on its own fresh hash.
+     */
+    private void publishWorkersPerVersionMetrics(
+            final MetricsScope metricsScope, final InMemoryStorageView inMemoryStorageView) {
+        // The leader's segment: the same set of workers the deciders balance (leaseTakingCandidates).
+        final int workersInSegment =
+                inMemoryStorageView.getLeaseTakingCandidates().size();
+        metricsScope.addData(
+                inMemoryStorageView.isPrimaryVersionLeader()
+                        ? METRIC_NUM_WORKERS_ON_PRIMARY_VERSION
+                        : METRIC_NUM_WORKERS_ON_DEPLOYING_VERSION,
+                workersInSegment,
+                StandardUnit.COUNT,
+                MetricsLevel.SUMMARY);
+    }
+
     private void publishLeaseAndWorkerCountMetrics(
             final MetricsScope metricsScope, final InMemoryStorageView inMemoryStorageView) {
         // Names of the metrics are kept in sync with what is published in LeaseTaker.
@@ -449,9 +534,18 @@ public final class LeaseAssignmentManager {
         }
     }
 
-    private void prepareAfterLeaderSwitch() {
+    /**
+     * Clears the state kept between assignment runs. Called when this worker becomes leader, so a new leadership
+     * term starts fresh, and when it loses leadership, so the memory can be reclaimed.
+     */
+    private void clearLeaderState() {
         prevRunLeasesState.clear();
         noOfContinuousFailedAttempts = 0;
+    }
+
+    @VisibleForTesting
+    int getPrevRunLeasesStateSize() {
+        return prevRunLeasesState.size();
     }
 
     // Resolves and caches the stream ID for a given lease during lease acquisition.
@@ -508,9 +602,47 @@ public final class LeaseAssignmentManager {
          */
         private long leaseTableScanTime = 0L;
         /**
-         * Average throughput for all workers.
+         * Average throughput per worker that this leader balances towards. For the primary version Leader (and with
+         * segmenting off) it is all leases' throughput over all active workers. For the DeployingLeader it is the
+         * throughput of the leases its own workers hold over the number of its own workers, so it describes the same
+         * set of workers as {@link #assignableLeaseCount}.
          */
         private double targetAverageThroughput;
+
+        // Segment views computed once at the end of loadInMemoryStorageView.
+
+        /**
+         * Whether this leader is the primary version Leader (it holds the Leader lock) or the DeployingLeader in this
+         * run. Fixed at load time.
+         */
+        private boolean isPrimaryVersionLeader = true;
+
+        private List<WorkerMetricStats> workersOnVersionHash = Collections.emptyList();
+        private List<WorkerMetricStats> workersWithNoVersionHash = Collections.emptyList();
+        /**
+         * Workers that the LeaseAssignmentDecider can assign leases to. This list is used to calculate the fleet
+         * average for each metric. All active workers for the primary version Leader; for the DeployingLeader, only
+         * the workers on its version.
+         */
+        private List<WorkerMetricStats> assignableWorkers = Collections.emptyList();
+        /**
+         * Number of leases this leader can assign. The primary version Leader can assign unassigned leases and all
+         * owned leases; the DeployingLeader can only assign leases whose owner is on its version.
+         */
+        private long assignableLeaseCount = 0L;
+        /**
+         * Workers this leader may take leases from. Workers on the other version are always excluded, so the two
+         * leaders never move each other's leases.
+         * <ul>
+         *     <li>The primary version Leader takes from workers on its own version hash and from workers with no (or
+         *     a stale) version hash, such as workers running pre-segmenting code.</li>
+         *     <li>The DeployingLeader takes only from workers on its own version hash. A DeployingLeader exists only
+         *     while a deploy is in progress, and by then every worker in the fleet runs segmenting code and reports a
+         *     version, so there should be no workers without a version. If there are any, they are left to the
+         *     primary version Leader.</li>
+         * </ul>
+         */
+        private List<WorkerMetricStats> leaseTakingCandidates = Collections.emptyList();
 
         /**
          * Update {@ref inMemoryWorkerToLeasesMapping} with the change in ownership and update newLeaseAssignmentMap
@@ -574,8 +706,6 @@ public final class LeaseAssignmentManager {
                     // startup time and thus assigns 0 in that case to start with.
                     .orElse(0D);
 
-            targetAverageThroughput =
-                    averageLeaseThroughput * leaseList.size() / Math.max(1, activeWorkerMetrics.size());
             leaseList.forEach(lease -> {
                 if (isNull(lease.throughputKBps())) {
                     // If the lease is unassigned, it will not have any throughput value, use average throughput
@@ -588,6 +718,21 @@ public final class LeaseAssignmentManager {
                 updateWorkerThroughput(lease.actualOwner(), lease.throughputKBps());
             });
 
+            // Compute the segment views once per run. Every decision in the run then uses the same answer, instead
+            // of calling isPrimaryVersionLeader() 6-10 times and possibly getting different answers mid-run.
+            // Workers are fixed after load and lease moves stay within the assignable workers, so these
+            // don't change during the run.
+            this.isPrimaryVersionLeader = segmentingHandler.isPrimaryVersionLeader();
+            this.workersOnVersionHash = segmentingHandler.isEnabled()
+                    ? segmentingHandler.filterWorkersOnVersionHash(activeWorkerMetrics)
+                    : activeWorkerMetrics;
+            this.workersWithNoVersionHash =
+                    segmentingHandler.filterWorkersWithNoOrStaleVersionHash(activeWorkerMetrics);
+            this.assignableWorkers = isPrimaryVersionLeader ? activeWorkerMetrics : workersOnVersionHash;
+            this.assignableLeaseCount = computeAssignableLeaseCount();
+            this.leaseTakingCandidates = computeLeaseTakingCandidates();
+            this.targetAverageThroughput = computeTargetAverageThroughput(averageLeaseThroughput);
+
             this.activeWorkerIdSet = new HashSet<>();
             // Calculate initial ratio
             this.activeWorkerMetrics.forEach(workerMetrics -> {
@@ -599,6 +744,46 @@ public final class LeaseAssignmentManager {
                             getTotalAssignedThroughput(workerMetrics.getWorkerId()) / targetAverageThroughput);
                 }
             });
+        }
+
+        private double computeTargetAverageThroughput(final double averageLeaseThroughput) {
+            if (isPrimaryVersionLeader) {
+                return averageLeaseThroughput * leaseList.size() / Math.max(1, activeWorkerMetrics.size());
+            }
+            final double segmentThroughput = assignableWorkers.stream()
+                    .mapToDouble(worker -> getTotalAssignedThroughput(worker.getWorkerId()))
+                    .sum();
+            return segmentThroughput / Math.max(1, assignableWorkers.size());
+        }
+
+        private List<WorkerMetricStats> computeLeaseTakingCandidates() {
+            if (!isPrimaryVersionLeader) {
+                if (!workersWithNoVersionHash.isEmpty()) {
+                    log.warn(
+                            "DeployingLeader found {} active workers with no or a stale version hash; leaving them to "
+                                    + "the primary version Leader",
+                            workersWithNoVersionHash.size());
+                }
+                return workersOnVersionHash;
+            }
+            final Set<String> seenWorkerIds = new HashSet<>();
+            return Stream.concat(workersOnVersionHash.stream(), workersWithNoVersionHash.stream())
+                    .filter(worker -> seenWorkerIds.add(worker.getWorkerId()))
+                    .collect(Collectors.toList());
+        }
+
+        private long computeAssignableLeaseCount() {
+            if (isPrimaryVersionLeader) {
+                return leaseList.size();
+            }
+            final Set<String> assignableWorkerIds = assignableWorkers.stream()
+                    .map(WorkerMetricStats::getWorkerId)
+                    .collect(Collectors.toSet());
+            return leaseList.stream()
+                    .map(Lease::actualOwner)
+                    .filter(Objects::nonNull)
+                    .filter(assignableWorkerIds::contains)
+                    .count();
         }
 
         private void updateWorkerThroughput(final String workerId, final double leaseThroughput) {

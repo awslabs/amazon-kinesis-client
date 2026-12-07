@@ -60,15 +60,17 @@ import software.amazon.awssdk.services.dynamodb.DynamoDbAsyncClient;
 import software.amazon.awssdk.services.kinesis.KinesisAsyncClient;
 import software.amazon.awssdk.services.kinesis.KinesisServiceClientConfiguration;
 import software.amazon.awssdk.utils.StringUtils;
-import software.amazon.kinesis.checkpoint.Checkpoint;
 import software.amazon.kinesis.checkpoint.CheckpointConfig;
 import software.amazon.kinesis.checkpoint.CheckpointFactory;
 import software.amazon.kinesis.common.InitialPositionInStream;
 import software.amazon.kinesis.common.InitialPositionInStreamExtended;
 import software.amazon.kinesis.common.StreamConfig;
 import software.amazon.kinesis.common.StreamIdentifier;
+import software.amazon.kinesis.coordinator.migration.ClientVersion;
 import software.amazon.kinesis.coordinator.migration.MigrationStateMachine;
 import software.amazon.kinesis.coordinator.migration.MigrationStateMachineImpl;
+import software.amazon.kinesis.coordinator.migration.TableMigrationStatus;
+import software.amazon.kinesis.coordinator.migration.TableMigrationStatusProvider;
 import software.amazon.kinesis.coordinator.streamInfo.StreamIdCacheManager;
 import software.amazon.kinesis.coordinator.streamInfo.StreamIdOnboardingState;
 import software.amazon.kinesis.coordinator.streamInfo.StreamInfoDAO;
@@ -350,10 +352,12 @@ public class SchedulerTest {
         final List<ShardInfo> secondShardInfo =
                 Collections.singletonList(new ShardInfo(shardId, concurrencyToken, null, finalSequenceNumber));
 
-        final Checkpoint firstCheckpoint = new Checkpoint(firstSequenceNumber, null, null);
+        final Lease heldLease = new Lease();
+        heldLease.leaseKey(shardId);
+        heldLease.checkpoint(firstSequenceNumber);
 
         when(leaseCoordinator.getCurrentAssignments()).thenReturn(initialShardInfo, firstShardInfo, secondShardInfo);
-        when(checkpoint.getCheckpointObject(eq(shardId))).thenReturn(firstCheckpoint);
+        when(leaseCoordinator.getCurrentlyHeldLease(eq(shardId))).thenReturn(heldLease);
 
         Scheduler schedulerSpy = spy(scheduler);
         schedulerSpy.runProcessLoop();
@@ -366,7 +370,8 @@ public class SchedulerTest {
                 .buildConsumer(same(firstShardInfo.get(0)), eq(shardRecordProcessorFactory), eq(leaseCleanupManager));
         verify(schedulerSpy, never())
                 .buildConsumer(same(secondShardInfo.get(0)), eq(shardRecordProcessorFactory), eq(leaseCleanupManager));
-        verify(checkpoint).getCheckpointObject(eq(shardId));
+        verify(leaseCoordinator, atLeast(1)).getCurrentlyHeldLease(eq(shardId));
+        verify(checkpoint, never()).getCheckpointObject(anyString());
     }
 
     @Test
@@ -608,10 +613,11 @@ public class SchedulerTest {
                         sc.streamIdentifier().serialize()))
                 .collect(Collectors.toList());
 
-        final Checkpoint firstCheckpoint = new Checkpoint(firstSequenceNumber, null, null);
+        final Lease heldLease = new Lease();
+        heldLease.checkpoint(firstSequenceNumber);
 
         when(leaseCoordinator.getCurrentAssignments()).thenReturn(initialShardInfo, firstShardInfo, secondShardInfo);
-        when(checkpoint.getCheckpointObject(anyString())).thenReturn(firstCheckpoint);
+        when(leaseCoordinator.getCurrentlyHeldLease(anyString())).thenReturn(heldLease);
         retrievalConfig = new RetrievalConfig(kinesisClient, multiStreamTracker, applicationName)
                 .retrievalFactory(retrievalFactory);
         scheduler = new Scheduler(
@@ -1712,6 +1718,106 @@ public class SchedulerTest {
     public void testLeaseTableScanTotalSegmentsRejectsNonPositive() {
         assertThrows(IllegalArgumentException.class, () -> leaseManagementConfig.leaseTableScanTotalSegments(-1));
         assertThrows(IllegalArgumentException.class, () -> leaseManagementConfig.leaseTableScanTotalSegments(0));
+    }
+
+    /**
+     * The deploying leader returns true from isLeader() but must only rebalance leases. It must
+     * not run multi-stream sync (new-stream shard sync, stale-stream lease deletion) or start StreamInfoManager.
+     */
+    @Test
+    public void runProcessLoop_deployingLeader_skipsStreamSyncAndStreamInfo() throws Exception {
+        final Scheduler schedulerSpy = setUpLeaderForProcessLoop(false);
+
+        schedulerSpy.runProcessLoop();
+
+        verify(schedulerSpy, never()).checkAndSyncStreamShardsAndLeases();
+        verify(streamInfoManager, never()).start();
+        verify(streamInfoManager).stop(false);
+    }
+
+    @Test
+    public void runProcessLoop_primaryLeader_runsStreamSyncAndStreamInfo() throws Exception {
+        final Scheduler schedulerSpy = setUpLeaderForProcessLoop(true);
+
+        schedulerSpy.runProcessLoop();
+
+        verify(schedulerSpy).checkAndSyncStreamShardsAndLeases();
+        verify(streamInfoManager).start();
+    }
+
+    /**
+     * Fleet segmenting is allowed in client version 3X outside single-table migration (INIT, DEPLOYED, COMPLETE),
+     * and not while migration is in progress (PENDING) or before the status is known (UNKNOWN).
+     */
+    @Test
+    public void isFleetSegmentingAllowed_onlyOutsideTableMigration() throws Exception {
+        final MigrationStateMachine stateMachine = mock(MigrationStateMachine.class);
+        when(stateMachine.getCurrentClientVersion()).thenReturn(ClientVersion.CLIENT_VERSION_3X);
+        final TableMigrationStatusProvider provider = mock(TableMigrationStatusProvider.class);
+        final CoordinatorStateDAO dao = mock(CoordinatorStateDAO.class);
+        when(dao.isWriteRoutingAlignedWithLockClient()).thenReturn(true);
+        setSchedulerFieldToAccessible("migrationStateMachine", stateMachine);
+        setSchedulerFieldToAccessible("tableMigrationStatusProvider", provider);
+        setSchedulerFieldToAccessible("coordinatorStateDAO", dao);
+
+        for (final TableMigrationStatus status : TableMigrationStatus.values()) {
+            when(provider.getTableMigrationStatus()).thenReturn(status);
+            final boolean expected = status == TableMigrationStatus.TABLE_MIGRATION_STATUS_INIT
+                    || status == TableMigrationStatus.TABLE_MIGRATION_STATUS_DEPLOYED
+                    || status == TableMigrationStatus.TABLE_MIGRATION_STATUS_COMPLETE;
+            assertEquals(status.toString(), expected, scheduler.isFleetSegmentingAllowed());
+        }
+
+        // Write routing out of step with the lock table (worker initialized before the status changed).
+        when(provider.getTableMigrationStatus()).thenReturn(TableMigrationStatus.TABLE_MIGRATION_STATUS_COMPLETE);
+        when(dao.isWriteRoutingAlignedWithLockClient()).thenReturn(false);
+        assertFalse(scheduler.isFleetSegmentingAllowed());
+
+        // Not in client version 3X.
+        when(stateMachine.getCurrentClientVersion()).thenReturn(ClientVersion.CLIENT_VERSION_3X_WITH_ROLLBACK);
+        assertFalse(scheduler.isFleetSegmentingAllowed());
+    }
+
+    /** A worker configured to migrate to a single table only segments once the migration is COMPLETE. */
+    @Test
+    public void isFleetSegmentingAllowed_migratingWorker_onlyWhenComplete() throws Exception {
+        final MigrationStateMachine stateMachine = mock(MigrationStateMachine.class);
+        when(stateMachine.getCurrentClientVersion()).thenReturn(ClientVersion.CLIENT_VERSION_3X);
+        final TableMigrationStatusProvider provider = mock(TableMigrationStatusProvider.class);
+        final CoordinatorStateDAO dao = mock(CoordinatorStateDAO.class);
+        when(dao.isWriteRoutingAlignedWithLockClient()).thenReturn(true);
+        setSchedulerFieldToAccessible("migrationStateMachine", stateMachine);
+        setSchedulerFieldToAccessible("tableMigrationStatusProvider", provider);
+        setSchedulerFieldToAccessible("coordinatorStateDAO", dao);
+        // The scheduler holds this config instance.
+        coordinatorConfig.migrateAllEntitiesToLeaseTable(true);
+        try {
+            for (final TableMigrationStatus status : TableMigrationStatus.values()) {
+                when(provider.getTableMigrationStatus()).thenReturn(status);
+                assertEquals(
+                        status.toString(),
+                        status == TableMigrationStatus.TABLE_MIGRATION_STATUS_COMPLETE,
+                        scheduler.isFleetSegmentingAllowed());
+            }
+        } finally {
+            coordinatorConfig.migrateAllEntitiesToLeaseTable(false);
+        }
+    }
+
+    private Scheduler setUpLeaderForProcessLoop(final boolean onPrimaryVersion) throws Exception {
+        final software.amazon.kinesis.coordinator.LeaderDecider leaderDecider =
+                mock(software.amazon.kinesis.coordinator.LeaderDecider.class);
+        when(leaderDecider.isLeader(org.mockito.ArgumentMatchers.anyString())).thenReturn(true);
+        final software.amazon.kinesis.segmenting.FleetSegmentingHandler handler =
+                mock(software.amazon.kinesis.segmenting.FleetSegmentingHandler.class);
+        when(handler.isPrimaryVersionLeader()).thenReturn(onPrimaryVersion);
+        setSchedulerFieldToAccessible("leaderDecider", leaderDecider);
+        setSchedulerFieldToAccessible("segmentingHandler", handler);
+        setSchedulerFieldToAccessible("streamInfoManager", streamInfoManager);
+        when(leaseCoordinator.getCurrentAssignments()).thenReturn(Collections.emptyList());
+        final Scheduler schedulerSpy = spy(scheduler);
+        org.mockito.Mockito.doReturn(Collections.emptySet()).when(schedulerSpy).checkAndSyncStreamShardsAndLeases();
+        return schedulerSpy;
     }
 
     private void setSchedulerFieldToAccessible(final String varName, final Object mockComponent)

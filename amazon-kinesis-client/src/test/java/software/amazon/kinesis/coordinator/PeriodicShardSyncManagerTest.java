@@ -36,6 +36,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
+import org.mockito.Mockito;
 import org.mockito.runners.MockitoJUnitRunner;
 import software.amazon.awssdk.services.kinesis.model.HashKeyRange;
 import software.amazon.awssdk.services.kinesis.model.Shard;
@@ -49,8 +50,10 @@ import software.amazon.kinesis.leases.LeaseTableSnapshotProvider;
 import software.amazon.kinesis.leases.MultiStreamLease;
 import software.amazon.kinesis.leases.ShardDetector;
 import software.amazon.kinesis.leases.ShardSyncTaskManager;
+import software.amazon.kinesis.lifecycle.TaskResult;
 import software.amazon.kinesis.metrics.NullMetricsFactory;
 import software.amazon.kinesis.retrieval.kpl.ExtendedSequenceNumber;
+import software.amazon.kinesis.segmenting.FleetSegmentingHandler;
 
 import static org.mockito.Matchers.any;
 import static org.mockito.Matchers.anyLong;
@@ -89,8 +92,12 @@ public class PeriodicShardSyncManagerTest {
     @Mock
     ScheduledExecutorService mockScheduledExecutor;
 
+    @Mock
+    FleetSegmentingHandler mockSegmentingHandler;
+
     @Before
     public void setup() {
+        when(mockSegmentingHandler.isPrimaryVersionLeader()).thenReturn(true);
         streamIdentifier = StreamIdentifier.multiStreamInstance("123456789012:stream:456");
         periodicShardSyncManager = new PeriodicShardSyncManager(
                 "worker",
@@ -103,7 +110,8 @@ public class PeriodicShardSyncManagerTest {
                 new NullMetricsFactory(),
                 2 * 60 * 1000,
                 3,
-                new AtomicBoolean(true));
+                new AtomicBoolean(true),
+                mockSegmentingHandler);
         periodicShardSyncManager.start(leaderDecider);
     }
 
@@ -632,7 +640,8 @@ public class PeriodicShardSyncManagerTest {
                 new NullMetricsFactory(),
                 60000L,
                 3,
-                new AtomicBoolean(true));
+                new AtomicBoolean(true),
+                mockSegmentingHandler);
 
         // Create leases with a hole in hash range coverage
         List<Lease> leasesWithHole = createLeasesWithHole();
@@ -661,7 +670,8 @@ public class PeriodicShardSyncManagerTest {
                 new NullMetricsFactory(),
                 60000L,
                 3,
-                new AtomicBoolean(true));
+                new AtomicBoolean(true),
+                mockSegmentingHandler);
 
         // First call: create hole to populate tracker
         List<Lease> leasesWithHole = createLeasesWithHole();
@@ -706,7 +716,8 @@ public class PeriodicShardSyncManagerTest {
                 new NullMetricsFactory(),
                 60000L,
                 3,
-                new AtomicBoolean(true));
+                new AtomicBoolean(true),
+                mockSegmentingHandler);
 
         // Populate hashRangeHoleTrackerMap for all 3 streams by calling checkForShardSync with holes
         List<Lease> leasesWithHole = createLeasesWithHole();
@@ -771,7 +782,8 @@ public class PeriodicShardSyncManagerTest {
                 new NullMetricsFactory(),
                 60000L,
                 3,
-                new AtomicBoolean(true));
+                new AtomicBoolean(true),
+                mockSegmentingHandler);
 
         // Populate hashRangeHoleTrackerMap for both streams
         List<Lease> leasesWithHole = createLeasesWithHole();
@@ -832,7 +844,8 @@ public class PeriodicShardSyncManagerTest {
                 new NullMetricsFactory(),
                 60000L,
                 3,
-                new AtomicBoolean(true));
+                new AtomicBoolean(true),
+                mockSegmentingHandler);
 
         // Populate hashRangeHoleTrackerMap for both streams
         List<Lease> leasesWithHole = createLeasesWithHole();
@@ -887,7 +900,8 @@ public class PeriodicShardSyncManagerTest {
                 new NullMetricsFactory(),
                 60000L,
                 3,
-                new AtomicBoolean(true));
+                new AtomicBoolean(true),
+                mockSegmentingHandler);
 
         // Populate hashRangeHoleTrackerMap
         List<Lease> leasesWithHole = createLeasesWithHole();
@@ -943,6 +957,7 @@ public class PeriodicShardSyncManagerTest {
                 60000L,
                 3,
                 new AtomicBoolean(true),
+                mockSegmentingHandler,
                 snapshot);
         final LeaderDecider localLeaderDecider = mock(LeaderDecider.class);
         when(localLeaderDecider.isLeader(any())).thenReturn(true);
@@ -1038,6 +1053,94 @@ public class PeriodicShardSyncManagerTest {
         leases.add(lease2);
 
         return leases;
+    }
+
+    @Test
+    public void start_onPrimaryVersion_startsShardSync() {
+        PeriodicShardSyncManager manager = new PeriodicShardSyncManager(
+                "worker",
+                leaseRefresher,
+                currentStreamConfigMap,
+                shardSyncTaskManagerProvider,
+                streamToShardSyncTaskManagerMap,
+                mockScheduledExecutor,
+                true,
+                new NullMetricsFactory(),
+                2 * 60 * 1000,
+                3,
+                new AtomicBoolean(true),
+                mockSegmentingHandler);
+
+        manager.start(leaderDecider);
+
+        Assert.assertTrue(manager.isRunning());
+    }
+
+    /**
+     * F4: the leadership call can move this worker from Leader to DeployingLeader, so the version is checked after
+     * it. Here the worker was current before isLeader() and isn't after: no shard sync runs.
+     */
+    @Test
+    public void periodicShardSync_movedToDeployingLeaderByIsLeader_skips() throws Exception {
+        final ScheduledExecutorService localMockExecutor = mock(ScheduledExecutorService.class);
+        final Runnable[] capturedRunnable = new Runnable[1];
+        when(localMockExecutor.scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(), any(TimeUnit.class)))
+                .thenAnswer(invocation -> {
+                    capturedRunnable[0] = invocation.getArgument(0);
+                    return mock(ScheduledFuture.class);
+                });
+        final PeriodicShardSyncManager manager = new PeriodicShardSyncManager(
+                "worker",
+                leaseRefresher,
+                currentStreamConfigMap,
+                shardSyncTaskManagerProvider,
+                new HashMap<>(),
+                localMockExecutor,
+                true,
+                new NullMetricsFactory(),
+                60000L,
+                3,
+                new AtomicBoolean(true),
+                mockSegmentingHandler);
+        final LeaderDecider localLeaderDecider = mock(LeaderDecider.class);
+        when(mockSegmentingHandler.isPrimaryVersionLeader()).thenReturn(true);
+        when(localLeaderDecider.isLeader(any())).thenAnswer(invocation -> {
+            when(mockSegmentingHandler.isPrimaryVersionLeader()).thenReturn(false);
+            return true;
+        });
+        manager.start(localLeaderDecider);
+
+        capturedRunnable[0].run();
+
+        Mockito.verify(leaseRefresher, Mockito.never()).listLeases();
+        Mockito.verify(shardSyncTaskManagerProvider, Mockito.never()).apply(any());
+    }
+
+    @Test
+    public void syncShardsOnce_onDeployingVersion_skips() throws Exception {
+        when(mockSegmentingHandler.isPrimaryVersionLeader()).thenReturn(false);
+
+        periodicShardSyncManager.syncShardsOnce();
+
+        // shardSyncTaskManagerProvider should never be called
+        Mockito.verify(shardSyncTaskManagerProvider, Mockito.never()).apply(any());
+    }
+
+    @Test
+    public void syncShardsOnce_onPrimaryVersion_syncsAllStreams() throws Exception {
+        when(mockSegmentingHandler.isPrimaryVersionLeader()).thenReturn(true);
+
+        StreamConfig mockStreamConfig = mock(StreamConfig.class);
+        when(currentStreamConfigMap.values()).thenReturn(Collections.singletonList(mockStreamConfig));
+
+        ShardSyncTaskManager mockTaskManager = mock(ShardSyncTaskManager.class);
+        when(shardSyncTaskManagerProvider.apply(mockStreamConfig)).thenReturn(mockTaskManager);
+        when(mockTaskManager.callShardSyncTask()).thenReturn(new TaskResult(null));
+
+        periodicShardSyncManager.syncShardsOnce();
+
+        Mockito.verify(shardSyncTaskManagerProvider).apply(mockStreamConfig);
+        Mockito.verify(mockTaskManager).callShardSyncTask();
     }
 
     private List<Lease> generateInitialLeases(int initialShardCount) {

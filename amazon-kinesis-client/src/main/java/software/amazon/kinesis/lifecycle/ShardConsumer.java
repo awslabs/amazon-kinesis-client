@@ -190,12 +190,9 @@ public class ShardConsumer {
         if (failure != null) {
             return failure;
         }
-        Throwable dispatchFailure = subscriber.getAndResetDispatchFailure();
+        Throwable dispatchFailure = subscriber.getDispatchFailure();
         if (dispatchFailure != null) {
-            log.warn(
-                    "{} : Exception occurred while dispatching incoming data.  The incoming data has been skipped",
-                    streamIdentifier,
-                    dispatchFailure);
+            log.error("{} : Fatal error occurred while dispatching incoming data.", streamIdentifier, dispatchFailure);
             return dispatchFailure;
         }
 

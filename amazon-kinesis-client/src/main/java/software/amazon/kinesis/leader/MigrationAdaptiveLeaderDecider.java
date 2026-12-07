@@ -37,7 +37,7 @@ import static java.util.Objects.nonNull;
 public class MigrationAdaptiveLeaderDecider implements LeaderDecider {
 
     private final MetricsFactory metricsFactory;
-    private LeaderDecider currentLeaderDecider;
+    private LeaderDecider primaryLeaderDecider;
 
     public MigrationAdaptiveLeaderDecider(final MetricsFactory metricsFactory) {
         this.metricsFactory = metricsFactory;
@@ -45,15 +45,15 @@ public class MigrationAdaptiveLeaderDecider implements LeaderDecider {
 
     @Override
     public synchronized Boolean isLeader(final String workerId) {
-        if (currentLeaderDecider == null) {
+        if (primaryLeaderDecider == null) {
             throw new IllegalStateException("LeaderDecider uninitialized");
         }
 
         final MetricsScope scope =
                 MetricsUtil.createMetricsWithOperation(metricsFactory, METRIC_OPERATION_LEADER_DECIDER);
         try {
-            publishSelectedLeaderDeciderMetrics(scope, currentLeaderDecider);
-            return currentLeaderDecider.isLeader(workerId);
+            publishSelectedLeaderDeciderMetrics(scope, primaryLeaderDecider);
+            return primaryLeaderDecider.isLeader(workerId);
         } finally {
             MetricsUtil.endScope(scope);
         }
@@ -66,35 +66,35 @@ public class MigrationAdaptiveLeaderDecider implements LeaderDecider {
     }
 
     public synchronized void updateLeaderDecider(final LeaderDecider leaderDecider) {
-        if (currentLeaderDecider != null) {
-            currentLeaderDecider.shutdown();
+        if (primaryLeaderDecider != null) {
+            primaryLeaderDecider.shutdown();
             log.info(
                     "Updating leader decider dynamically from {} to {}",
-                    this.currentLeaderDecider.getClass().getSimpleName(),
+                    this.primaryLeaderDecider.getClass().getSimpleName(),
                     leaderDecider.getClass().getSimpleName());
         } else {
             log.info(
                     "Initializing dynamic leader decider with {}",
                     leaderDecider.getClass().getSimpleName());
         }
-        currentLeaderDecider = leaderDecider;
-        currentLeaderDecider.initialize();
+        primaryLeaderDecider = leaderDecider;
+        primaryLeaderDecider.initialize();
     }
 
     @Override
     public synchronized void releaseLeadershipIfHeld() {
-        if (currentLeaderDecider == null) {
+        if (primaryLeaderDecider == null) {
             throw new IllegalStateException("LeaderDecider uninitialized");
         }
-        currentLeaderDecider.releaseLeadershipIfHeld();
+        primaryLeaderDecider.releaseLeadershipIfHeld();
     }
 
     @Override
     public synchronized void shutdown() {
-        if (nonNull(currentLeaderDecider)) {
-            log.info("Shutting down current {}", currentLeaderDecider.getClass().getSimpleName());
-            currentLeaderDecider.shutdown();
-            currentLeaderDecider = null;
+        if (nonNull(primaryLeaderDecider)) {
+            log.info("Shutting down current {}", primaryLeaderDecider.getClass().getSimpleName());
+            primaryLeaderDecider.shutdown();
+            primaryLeaderDecider = null;
         } else {
             log.info("LeaderDecider has already been shutdown");
         }
