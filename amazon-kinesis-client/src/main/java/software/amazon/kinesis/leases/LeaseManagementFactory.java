@@ -83,6 +83,17 @@ public interface LeaseManagementFactory {
         throw new UnsupportedOperationException("createShardSyncTaskManager method not implemented");
     }
 
+    /**
+     * Gives the factory the lease table snapshot that the Scheduler shares across its shard sync paths. The Scheduler
+     * calls this before it creates any shard sync task manager. A factory can pass the snapshot to the shard syncers
+     * it creates in {@link #createShardSyncTaskManager(MetricsFactory, StreamConfig, DeletedStreamListProvider,
+     * StreamInfoManager)}, so they read the current leases from it instead of scanning the lease table.
+     *
+     * <p>The default ignores the snapshot. Factories that don't use it, including subclasses that override
+     * {@code createShardSyncTaskManager} with their own shard syncer, behave as before.</p>
+     */
+    default void setLeaseTableSnapshotProvider(LeaseTableSnapshotProvider leaseTableSnapshotProvider) {}
+
     DynamoDBLeaseRefresher createLeaseRefresher();
 
     /**

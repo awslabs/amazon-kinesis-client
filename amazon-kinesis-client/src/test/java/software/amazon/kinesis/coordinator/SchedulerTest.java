@@ -17,6 +17,7 @@ package software.amazon.kinesis.coordinator;
 
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -125,6 +126,7 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Matchers.any;
+import static org.mockito.Matchers.anyInt;
 import static org.mockito.Matchers.anyLong;
 import static org.mockito.Matchers.anyString;
 import static org.mockito.Matchers.eq;
@@ -221,7 +223,7 @@ public class SchedulerTest {
     private Map<StreamIdentifier, ShardDetector> shardDetectorMap;
 
     @Before
-    public void setup() {
+    public void setup() throws Exception {
         shardSyncTaskManagerMap = new HashMap<>();
         shardDetectorMap = new HashMap<>();
         shardRecordProcessorFactory = new TestShardRecordProcessorFactory();
@@ -269,6 +271,11 @@ public class SchedulerTest {
         when(leaseCoordinator.getConsumerId()).thenReturn(CONSUMER_ID);
         when(dynamoDBLeaseRefresher.waitUntilLeaseOwnerToLeaseKeyIndexExists(anyLong(), anyLong()))
                 .thenReturn(true);
+        // The Scheduler reads the lease table through LeaseTableSnapshotProvider, which uses the parallel scan. Serve
+        // it from the listLeases() stubs the tests set up.
+        when(dynamoDBLeaseRefresher.listLeasesParallely(any(), anyInt()))
+                .thenAnswer(invocation -> new AbstractMap.SimpleEntry<>(
+                        dynamoDBLeaseRefresher.listLeases(), Collections.<String>emptyList()));
         when(retrievalFactory.createGetRecordsCache(
                         any(ShardInfo.class), any(StreamConfig.class), any(MetricsFactory.class), anyString()))
                 .thenReturn(recordsPublisher);
@@ -474,6 +481,36 @@ public class SchedulerTest {
         verify(streamIdCacheManager, never()).removeStreamId(stream2); // Has 4 active shards
         verify(streamIdCacheManager).removeStreamId(stream3); // Has 0 active shards
         verify(streamIdCacheManager, never()).removeStreamId(stream4); // Has 1 active shard
+    }
+
+    /**
+     * The Scheduler hands its lease table snapshot to the lease management factory and creates shard sync task
+     * managers through the four-argument createShardSyncTaskManager, so factories that override that method with
+     * their own shard syncer keep being used.
+     */
+    @Test
+    public final void testSchedulerGivesSnapshotToFactoryAndUsesItsShardSyncTaskManager() {
+        final LeaseManagementFactory factory = spy(new TestKinesisLeaseManagementFactory(false, false));
+        leaseManagementConfig = new LeaseManagementConfig(
+                        tableName, applicationName, dynamoDBClient, kinesisClient, workerIdentifier)
+                .leaseManagementFactory(factory);
+        scheduler = new Scheduler(
+                checkpointConfig,
+                coordinatorConfig,
+                leaseManagementConfig,
+                lifecycleConfig,
+                metricsConfig,
+                processorConfig,
+                retrievalConfig);
+
+        verify(factory).setLeaseTableSnapshotProvider(same(scheduler.leaseTableSnapshotProvider()));
+
+        final StreamConfig streamConfig =
+                scheduler.currentStreamConfigMap().values().iterator().next();
+        scheduler.shardSyncTaskManagerProvider().apply(streamConfig);
+
+        verify(factory, atLeast(1))
+                .createShardSyncTaskManager(any(), same(streamConfig), any(DeletedStreamListProvider.class), any());
     }
 
     @Test

@@ -81,6 +81,12 @@ public class HierarchicalShardSyncer {
 
     private final StreamInfoManager streamInfoManager;
 
+    /**
+     * Shared lease table snapshot to read the current leases from, or null to scan the table on every sync. See
+     * {@link LeaseTableSnapshotProvider}.
+     */
+    private final LeaseTableSnapshotProvider leaseTableSnapshotProvider;
+
     private static final String MIN_HASH_KEY = BigInteger.ZERO.toString();
     private static final String MAX_HASH_KEY =
             new BigInteger("2").pow(128).subtract(BigInteger.ONE).toString();
@@ -108,10 +114,40 @@ public class HierarchicalShardSyncer {
             final String streamIdentifier,
             final DeletedStreamListProvider deletedStreamListProvider,
             final StreamInfoManager streamInfoManager) {
+        this(isMultiStreamMode, streamIdentifier, deletedStreamListProvider, streamInfoManager, null);
+    }
+
+    /**
+     * @param leaseTableSnapshotProvider shared lease table snapshot to read the current leases from, or null to scan
+     *     the lease table on every sync
+     */
+    public HierarchicalShardSyncer(
+            final boolean isMultiStreamMode,
+            final String streamIdentifier,
+            final DeletedStreamListProvider deletedStreamListProvider,
+            final StreamInfoManager streamInfoManager,
+            final LeaseTableSnapshotProvider leaseTableSnapshotProvider) {
         this.isMultiStreamMode = isMultiStreamMode;
         this.streamIdentifier = streamIdentifier;
         this.deletedStreamListProvider = deletedStreamListProvider;
         this.streamInfoManager = streamInfoManager;
+        this.leaseTableSnapshotProvider = leaseTableSnapshotProvider;
+    }
+
+    /**
+     * The leases of this syncer's stream: from the shared snapshot if there is one, else from a scan of the lease
+     * table. In multi-stream mode the scan is filtered to the stream, but DynamoDB still reads the whole table.
+     */
+    private List<Lease> listCurrentLeases(final ShardDetector shardDetector, final LeaseRefresher leaseRefresher)
+            throws DependencyException, InvalidStateException, ProvisionedThroughputException {
+        if (leaseTableSnapshotProvider != null) {
+            return isMultiStreamMode
+                    ? leaseTableSnapshotProvider.getLeases(shardDetector.streamIdentifier())
+                    : leaseTableSnapshotProvider.getLeases();
+        }
+        return isMultiStreamMode
+                ? leaseRefresher.listLeasesForStream(shardDetector.streamIdentifier())
+                : leaseRefresher.listLeases();
     }
 
     private static String getShardIdFromLease(Lease lease, MultiStreamArgs multiStreamArgs) {
@@ -185,9 +221,7 @@ public class HierarchicalShardSyncer {
         if (!ignoreUnexpectedChildShards) {
             assertAllParentShardsAreClosed(inconsistentShardIds);
         }
-        final List<Lease> currentLeases = isMultiStreamMode
-                ? leaseRefresher.listLeasesForStream(shardDetector.streamIdentifier())
-                : leaseRefresher.listLeases();
+        final List<Lease> currentLeases = listCurrentLeases(shardDetector, leaseRefresher);
         final MultiStreamArgs multiStreamArgs =
                 new MultiStreamArgs(isMultiStreamMode, shardDetector.streamIdentifier());
         final LeaseSynchronizer leaseSynchronizer = isLeaseTableEmpty

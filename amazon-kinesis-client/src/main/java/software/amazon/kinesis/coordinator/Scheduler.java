@@ -87,6 +87,7 @@ import software.amazon.kinesis.leases.LeaseManagementConfig.WorkerUtilizationAwa
 import software.amazon.kinesis.leases.LeaseManagementFactory;
 import software.amazon.kinesis.leases.LeaseRefresher;
 import software.amazon.kinesis.leases.LeaseSerializer;
+import software.amazon.kinesis.leases.LeaseTableSnapshotProvider;
 import software.amazon.kinesis.leases.MultiStreamLease;
 import software.amazon.kinesis.leases.ShardDetector;
 import software.amazon.kinesis.leases.ShardInfo;
@@ -192,6 +193,10 @@ public class Scheduler implements Runnable {
     private final long listShardsBackoffTimeMillis;
     private final int maxListShardsRetryAttempts;
     private final LeaseRefresher leaseRefresher;
+
+    /** Shared, short-lived snapshot of the lease table for the shard sync paths that read the whole table. */
+    private final LeaseTableSnapshotProvider leaseTableSnapshotProvider;
+
     private final Function<StreamConfig, ShardDetector> shardDetectorProvider;
     private final boolean ignoreUnexpetedChildShards;
     private final AggregatorUtil aggregatorUtil;
@@ -357,6 +362,11 @@ public class Scheduler implements Runnable {
         this.leaseCoordinator = leaseManagementFactory.createLeaseCoordinator(
                 this.metricsFactory, shardInfoShardConsumerMap, this.streamIdCacheManager);
         this.leaseRefresher = this.leaseCoordinator.leaseRefresher();
+        this.leaseTableSnapshotProvider = new LeaseTableSnapshotProvider(
+                leaseRefresher, isMultiStreamMode, LeaseTableSnapshotProvider.DEFAULT_TTL, metricsFactory);
+        // Hand the snapshot to the factory instead of passing it to createShardSyncTaskManager, so that factories
+        // which override createShardSyncTaskManager with their own shard syncer keep being called.
+        leaseManagementFactory.setLeaseTableSnapshotProvider(leaseTableSnapshotProvider);
 
         this.leaseAssignmentModeProvider = new MigrationAdaptiveLeaseAssignmentModeProvider();
 
@@ -449,12 +459,14 @@ public class Scheduler implements Runnable {
                 currentStreamConfigMap,
                 shardSyncTaskManagerProvider,
                 streamToShardSyncTaskManagerMap,
+                Executors.newSingleThreadScheduledExecutor(),
                 isMultiStreamMode,
                 metricsFactory,
                 leaseManagementConfig.leasesRecoveryAuditorExecutionFrequencyMillis(),
                 leaseManagementConfig.leasesRecoveryAuditorInconsistencyConfidenceThreshold(),
                 leaderSynced,
-                segmentingHandler);
+                segmentingHandler,
+                leaseTableSnapshotProvider);
         this.leaseCleanupManager = leaseManagementFactory.createLeaseCleanupManager(metricsFactory);
         this.schemaRegistryDecoder = this.retrievalConfig.glueSchemaRegistryDeserializer() == null
                 ? null
@@ -984,8 +996,7 @@ public class Scheduler implements Runnable {
 
     private List<MultiStreamLease> fetchMultiStreamLeases()
             throws DependencyException, ProvisionedThroughputException, InvalidStateException {
-        return (List<MultiStreamLease>)
-                ((List) leaseCoordinator.leaseRefresher().listLeases());
+        return (List<MultiStreamLease>) ((List) leaseTableSnapshotProvider.getLeases());
     }
 
     private void removeStreamsFromStaleStreamsList(Set<StreamIdentifier> streamIdentifiers) {
@@ -1234,6 +1245,7 @@ public class Scheduler implements Runnable {
             leaseCleanupManager.shutdown();
 
             leaderElectedPeriodicShardSyncManager.stop();
+            leaseTableSnapshotProvider.shutdown();
             workerStateChangeListener.onWorkerStateChange(WorkerStateChangeListener.WorkerState.SHUT_DOWN);
             streamInfoManager.stop(true);
             streamIdCacheManager.stop();
