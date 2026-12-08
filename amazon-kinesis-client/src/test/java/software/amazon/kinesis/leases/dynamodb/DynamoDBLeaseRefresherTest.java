@@ -13,6 +13,7 @@ import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import software.amazon.awssdk.services.dynamodb.DynamoDbAsyncClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
@@ -1108,6 +1109,59 @@ class DynamoDBLeaseRefresherTest {
         assertFalse(leaseRefresher.isLeaseTableEmpty());
         // Verify both pages were fetched
         verify(mockDdbClient, times(2)).scan(any(ScanRequest.class));
+    }
+
+    /**
+     * The emptiness check only needs one lease, so its scan carries a small Limit. Without one, DynamoDB reads and
+     * charges for a full 1 MB page on every call.
+     */
+    @Test
+    void isLeaseTableEmpty_scansWithSmallPageLimit()
+            throws DependencyException, InvalidStateException, ProvisionedThroughputException {
+        final DynamoDbAsyncClient mockDdbClient = mock(DynamoDbAsyncClient.class);
+        final DynamoDBLeaseRefresher leaseRefresher = createLeaseRefresherWithMockClient(mockDdbClient);
+        final Map<String, AttributeValue> leaseItem =
+                new DynamoDBLeaseSerializer().toDynamoRecord(createDummyLease("lease1", "owner1"));
+        when(mockDdbClient.scan(any(ScanRequest.class)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        ScanResponse.builder().items(leaseItem).build()));
+
+        assertFalse(leaseRefresher.isLeaseTableEmpty());
+
+        final ArgumentCaptor<ScanRequest> request = ArgumentCaptor.forClass(ScanRequest.class);
+        verify(mockDdbClient).scan(request.capture());
+        assertEquals(10, request.getValue().limit());
+    }
+
+    /** Listing every lease reads full pages: the scan carries no Limit. */
+    @Test
+    void listLeases_scansWithoutPageLimit()
+            throws DependencyException, InvalidStateException, ProvisionedThroughputException {
+        final DynamoDbAsyncClient mockDdbClient = mock(DynamoDbAsyncClient.class);
+        final DynamoDBLeaseRefresher leaseRefresher = createLeaseRefresherWithMockClient(mockDdbClient);
+        when(mockDdbClient.scan(any(ScanRequest.class)))
+                .thenReturn(
+                        CompletableFuture.completedFuture(ScanResponse.builder().build()));
+
+        leaseRefresher.listLeases();
+
+        final ArgumentCaptor<ScanRequest> request = ArgumentCaptor.forClass(ScanRequest.class);
+        verify(mockDdbClient).scan(request.capture());
+        assertNull(request.getValue().limit());
+    }
+
+    private static DynamoDBLeaseRefresher createLeaseRefresherWithMockClient(final DynamoDbAsyncClient mockDdbClient) {
+        return new DynamoDBLeaseRefresher(
+                TEST_LEASE_TABLE,
+                mockDdbClient,
+                new DynamoDBLeaseSerializer(),
+                true,
+                NOOP_TABLE_CREATOR_CALLBACK,
+                Duration.ofSeconds(10),
+                new DdbTableConfig(),
+                false,
+                false,
+                new ArrayList<>());
     }
 
     @Test

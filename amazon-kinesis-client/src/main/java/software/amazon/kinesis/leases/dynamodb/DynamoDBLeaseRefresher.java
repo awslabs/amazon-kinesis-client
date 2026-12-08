@@ -118,6 +118,13 @@ public class DynamoDBLeaseRefresher implements LeaseRefresher {
     private static final String STREAM_NAME = "streamName";
     private static final String DDB_STREAM_NAME = ":streamName";
 
+    /**
+     * Scan page size for {@link #isLeaseTableEmpty()}. Small, so the check reads a few items instead of a full 1 MB
+     * page, but more than one, so a table that holds only non-lease items (such as worker metrics) is walked in few
+     * requests.
+     */
+    private static final int LEASE_TABLE_EMPTY_CHECK_PAGE_SIZE = 10;
+
     private static final String DDB_LEASE_OWNER = ":" + LEASE_OWNER_KEY;
 
     private static final String LEASE_OWNER_INDEX_QUERY_CONDITIONAL_EXPRESSION =
@@ -658,7 +665,7 @@ public class DynamoDBLeaseRefresher implements LeaseRefresher {
     @Override
     public boolean isLeaseTableEmpty()
             throws DependencyException, InvalidStateException, ProvisionedThroughputException {
-        return list(1, null).isEmpty();
+        return list(LEASE_TABLE_EMPTY_CHECK_PAGE_SIZE, 1, null).isEmpty();
     }
 
     /**
@@ -673,11 +680,30 @@ public class DynamoDBLeaseRefresher implements LeaseRefresher {
      */
     List<Lease> list(Integer limit, StreamIdentifier streamIdentifier)
             throws DependencyException, InvalidStateException, ProvisionedThroughputException {
+        return list(limit, limit, streamIdentifier);
+    }
+
+    /**
+     * Scans the lease table page by page, skipping items that are not leases, until it has collected
+     * {@code maxLeases} leases or reached the end of the table.
+     *
+     * @param pageSize the scan request's Limit: how many items DynamoDB reads, and charges for, per request. Null
+     *     reads full 1 MB pages.
+     * @param maxLeases stop once this many leases have been collected. Null collects every lease.
+     * @param streamIdentifier streamIdentifier for multi-stream mode. Can be null.
+     */
+    private List<Lease> list(Integer pageSize, Integer maxLeases, StreamIdentifier streamIdentifier)
+            throws DependencyException, InvalidStateException, ProvisionedThroughputException {
         log.debug("Listing leases from table {}", table);
 
-        final int effectiveLimit = (limit == null) ? Integer.MAX_VALUE : limit;
+        final int effectiveLimit = (maxLeases == null) ? Integer.MAX_VALUE : maxLeases;
 
         ScanRequest.Builder scanRequestBuilder = ScanRequest.builder().tableName(table);
+        if (pageSize != null) {
+            // Without a Limit, DynamoDB reads (and charges for) a full 1 MB page even when only a few leases are
+            // needed.
+            scanRequestBuilder = scanRequestBuilder.limit(pageSize);
+        }
 
         if (streamIdentifier != null) {
             final Map<String, AttributeValue> expressionAttributeValues = ImmutableMap.of(
