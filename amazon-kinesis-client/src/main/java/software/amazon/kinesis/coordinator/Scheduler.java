@@ -1376,6 +1376,7 @@ public class Scheduler implements Runnable {
                 leaseCleanupManager,
                 schemaRegistryDecoder,
                 this.consumerId);
+        argument.maxLeasesForWorker(leaseManagementConfig.maxLeasesForWorker());
         int shardConsumerSubscriberBufferSize = 8;
         if (retrievalConfig.retrievalSpecificConfig() != null
                 && retrievalConfig.retrievalSpecificConfig() instanceof PollingConfig) {

@@ -80,6 +80,14 @@ public interface LeaseCoordinator {
     LeaseRefresher leaseRefresher();
 
     /**
+     * @return the {@link LeaseRenewer} that renews this worker's leases, or null if this coordinator doesn't expose
+     *     one. Without a renewer, leases for child shards are created unassigned at shard end, as before.
+     */
+    default LeaseRenewer leaseRenewer() {
+        return null;
+    }
+
+    /**
      * @return currently held leases
      */
     Collection<Lease> getAssignments();

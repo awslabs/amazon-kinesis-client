@@ -3379,4 +3379,25 @@ public class HierarchicalShardSyncerTest {
 
         return lease;
     }
+
+    /** A child shard lease created with an owner is owned by it and can be added to the lease renewer. */
+    @Test
+    public void testCreateLeaseForChildShard_withOwner() throws Exception {
+        final software.amazon.awssdk.services.kinesis.model.ChildShard childShard =
+                software.amazon.awssdk.services.kinesis.model.ChildShard.builder()
+                        .shardId("shardId-000000000002")
+                        .parentShards(Collections.singletonList("shardId-000000000000"))
+                        .hashKeyRange(ShardObjectHelper.newHashKeyRange("0", "49"))
+                        .build();
+        final StreamIdentifier streamIdentifier = StreamIdentifier.singleStreamInstance("stream");
+
+        final Lease owned = hierarchicalShardSyncer.createLeaseForChildShard(childShard, streamIdentifier, "worker-1");
+        assertEquals("worker-1", owned.leaseOwner());
+        assertTrue(owned.lastCounterIncrementNanos() != null);
+        assertEquals(ExtendedSequenceNumber.TRIM_HORIZON, owned.checkpoint());
+
+        final Lease unowned = hierarchicalShardSyncer.createLeaseForChildShard(childShard, streamIdentifier);
+        assertEquals(null, unowned.leaseOwner());
+        assertEquals(null, unowned.lastCounterIncrementNanos());
+    }
 }

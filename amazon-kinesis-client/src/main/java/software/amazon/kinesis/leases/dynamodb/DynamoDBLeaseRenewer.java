@@ -82,6 +82,9 @@ public class DynamoDBLeaseRenewer implements LeaseRenewer {
     private final int leaseTableScanTotalSegments;
     private final ConcurrentNavigableMap<String, Lease> ownedLeases = new ConcurrentSkipListMap<>();
 
+    /** Serializes adds to {@link #ownedLeases}, so a capped add can count and add without another add in between. */
+    private final Object addLeasesLock = new Object();
+
     /**
      * Constructor.
      *
@@ -436,29 +439,58 @@ public class DynamoDBLeaseRenewer implements LeaseRenewer {
     public void addLeasesToRenew(Collection<Lease> newLeases) {
         verifyNotNull(newLeases, "newLeases cannot be null");
 
-        for (Lease lease : newLeases) {
-            if (lease.lastCounterIncrementNanos() == null) {
-                log.info(
-                        "addLeasesToRenew ignoring lease with key {} because it does not have lastRenewalNanos set",
-                        lease.leaseKey());
-                continue;
+        synchronized (addLeasesLock) {
+            for (Lease lease : newLeases) {
+                addLeaseToRenew(lease);
             }
-
-            Lease authoritativeLease = lease.copy();
-
-            /*
-             * Assign a concurrency token when we add this to the set of currently owned leases. This ensures that
-             * every time we acquire a lease, it gets a new concurrency token.
-             */
-            authoritativeLease.concurrencyToken(UUID.randomUUID());
-            if (nonNull(lease.throughputKBps())) {
-                leaseStatsRecorder.recordStats(LeaseStatsRecorder.LeaseStats.builder()
-                        .leaseKey(lease.leaseKey())
-                        .bytes(Math.round(lease.throughputKBps() * BYTES_PER_KB)) // Convert KB to Bytes
-                        .build());
-            }
-            ownedLeases.put(authoritativeLease.leaseKey(), authoritativeLease);
         }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Counting and adding happen under the same lock as {@link #addLeasesToRenew(Collection)}, so concurrent adds
+     * can't push this worker past {@code maxLeases}.</p>
+     */
+    @Override
+    public Collection<Lease> addLeasesToRenew(Collection<Lease> newLeases, int maxLeases) {
+        verifyNotNull(newLeases, "newLeases cannot be null");
+
+        final List<Lease> rejected = new ArrayList<>();
+        synchronized (addLeasesLock) {
+            for (Lease lease : newLeases) {
+                if (ownedLeases.size() >= maxLeases || !addLeaseToRenew(lease)) {
+                    rejected.add(lease);
+                }
+            }
+        }
+        return rejected;
+    }
+
+    /** Adds one lease to the held leases. Returns false if the lease is ignored because lastRenewalNanos isn't set. */
+    private boolean addLeaseToRenew(Lease lease) {
+        if (lease.lastCounterIncrementNanos() == null) {
+            log.info(
+                    "addLeasesToRenew ignoring lease with key {} because it does not have lastRenewalNanos set",
+                    lease.leaseKey());
+            return false;
+        }
+
+        Lease authoritativeLease = lease.copy();
+
+        /*
+         * Assign a concurrency token when we add this to the set of currently owned leases. This ensures that
+         * every time we acquire a lease, it gets a new concurrency token.
+         */
+        authoritativeLease.concurrencyToken(UUID.randomUUID());
+        if (nonNull(lease.throughputKBps())) {
+            leaseStatsRecorder.recordStats(LeaseStatsRecorder.LeaseStats.builder()
+                    .leaseKey(lease.leaseKey())
+                    .bytes(Math.round(lease.throughputKBps() * BYTES_PER_KB)) // Convert KB to Bytes
+                    .build());
+        }
+        ownedLeases.put(authoritativeLease.leaseKey(), authoritativeLease);
+        return true;
     }
 
     /**

@@ -355,6 +355,11 @@ public class DynamoDBLeaseCoordinator implements LeaseCoordinator {
     }
 
     @Override
+    public LeaseRenewer leaseRenewer() {
+        return leaseRenewer;
+    }
+
+    @Override
     public Collection<Lease> getAssignments() {
         return leaseRenewer.getCurrentlyHeldLeases().values();
     }

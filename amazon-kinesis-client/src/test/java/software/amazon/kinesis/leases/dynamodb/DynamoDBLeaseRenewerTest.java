@@ -1,12 +1,17 @@
 package software.amazon.kinesis.leases.dynamodb;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import com.amazonaws.services.dynamodbv2.local.embedded.DynamoDBEmbedded;
@@ -167,6 +172,73 @@ class DynamoDBLeaseRenewerTest {
         lease.throughputKBps(1);
         lease.lastCounterIncrementNanos(System.nanoTime());
         return lease;
+    }
+
+    @Test
+    void addLeasesToRenewWithMax_underLimit_addsAll() {
+        leaseRenewer.addLeasesToRenew(ImmutableList.of(createDummyLease("held-1", WORKER_ID)));
+
+        final Collection<Lease> rejected = leaseRenewer.addLeasesToRenew(
+                ImmutableList.of(createDummyLease("new-1", WORKER_ID), createDummyLease("new-2", WORKER_ID)), 3);
+
+        assertTrue(rejected.isEmpty());
+        assertEquals(3, leaseRenewer.getCurrentlyHeldLeases().size());
+    }
+
+    @Test
+    void addLeasesToRenewWithMax_atLimit_addsUpToLimitAndReturnsRest() {
+        leaseRenewer.addLeasesToRenew(ImmutableList.of(createDummyLease("held-1", WORKER_ID)));
+        final Lease first = createDummyLease("new-1", WORKER_ID);
+        final Lease second = createDummyLease("new-2", WORKER_ID);
+
+        final Collection<Lease> rejected = leaseRenewer.addLeasesToRenew(ImmutableList.of(first, second), 2);
+
+        assertEquals(ImmutableList.of(second), new ArrayList<>(rejected));
+        assertEquals(2, leaseRenewer.getCurrentlyHeldLeases().size());
+        assertTrue(leaseRenewer.getCurrentlyHeldLeases().containsKey("new-1"));
+    }
+
+    @Test
+    void addLeasesToRenewWithMax_leaseWithoutLastRenewal_returnedAsRejected() {
+        final Lease noRenewalTime = createDummyLease("new-1", WORKER_ID);
+        noRenewalTime.lastCounterIncrementNanos(null);
+
+        final Collection<Lease> rejected = leaseRenewer.addLeasesToRenew(ImmutableList.of(noRenewalTime), 10);
+
+        assertEquals(1, rejected.size());
+        assertTrue(leaseRenewer.getCurrentlyHeldLeases().isEmpty());
+    }
+
+    @Test
+    void addLeasesToRenewWithMax_concurrentCallers_neverExceedLimit() throws Exception {
+        final int maxLeases = 10;
+        final int threads = 8;
+        final ExecutorService pool = Executors.newFixedThreadPool(threads);
+        final CountDownLatch start = new CountDownLatch(1);
+        final List<Future<Collection<Lease>>> results = new ArrayList<>();
+        try {
+            for (int t = 0; t < threads; t++) {
+                final int thread = t;
+                results.add(pool.submit(() -> {
+                    start.await();
+                    return leaseRenewer.addLeasesToRenew(
+                            ImmutableList.of(
+                                    createDummyLease("t" + thread + "-a", WORKER_ID),
+                                    createDummyLease("t" + thread + "-b", WORKER_ID)),
+                            maxLeases);
+                }));
+            }
+            start.countDown();
+            int rejected = 0;
+            for (Future<Collection<Lease>> result : results) {
+                rejected += result.get(30, TimeUnit.SECONDS).size();
+            }
+
+            assertEquals(maxLeases, leaseRenewer.getCurrentlyHeldLeases().size());
+            assertEquals(threads * 2 - maxLeases, rejected);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test
