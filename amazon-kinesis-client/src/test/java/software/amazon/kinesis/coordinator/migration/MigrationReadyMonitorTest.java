@@ -230,6 +230,80 @@ public class MigrationReadyMonitorTest {
         verify(mockRunnableCallback, times(1)).run();
     }
 
+    @Test
+    public void testUnassignedLeaseDoesNotBlockMigration() throws Exception {
+        final TestData data = TEST_DATA_MAP.get(TestDataType.WORKER_READY_CONDITION_MET);
+        final Lease unassignedLease = new Lease();
+        unassignedLease.leaseKey("shardId-unassigned");
+        unassignedLease.checkpoint(ExtendedSequenceNumber.TRIM_HORIZON);
+        final List<Lease> leaseList = new ArrayList<>(data.leaseList);
+        leaseList.add(unassignedLease);
+
+        when(mockTimeProvider.call()).thenReturn(80 * 1000L);
+        when(mockLeaseRefresher.isLeaseOwnerToLeaseKeyIndexActive()).thenReturn(true);
+        when(mockLeaderDecider.isLeader(eq(WORKER_ID))).thenReturn(true);
+        when(mockWorkerMetricsDao.getAllWorkerMetricStats()).thenReturn(data.workerMetrics);
+        when(mockLeaseRefresher.listLeases()).thenReturn(leaseList);
+
+        monitorUnderTest.startMonitor();
+        final ArgumentCaptor<Runnable> runnableArgumentCaptor = ArgumentCaptor.forClass(Runnable.class);
+        verify(mockScheduler)
+                .scheduleWithFixedDelay(runnableArgumentCaptor.capture(), anyLong(), anyLong(), any(TimeUnit.class));
+
+        runnableArgumentCaptor.getValue().run();
+
+        verify(mockRunnableCallback, times(1)).run();
+    }
+
+    @Test
+    public void testUnassignedLeaseDoesNotHideOwnerWithoutWorkerMetrics() throws Exception {
+        final TestData data = TEST_DATA_MAP.get(TestDataType.WORKER_READY_CONDITION_NOT_MET_WITH_PARTIAL_WORKER_STATS);
+        final Lease unassignedLease = new Lease();
+        unassignedLease.leaseKey("shardId-unassigned");
+        unassignedLease.checkpoint(ExtendedSequenceNumber.TRIM_HORIZON);
+        final List<Lease> leaseList = new ArrayList<>(data.leaseList);
+        leaseList.add(unassignedLease);
+
+        when(mockTimeProvider.call()).thenReturn(80 * 1000L);
+        when(mockLeaseRefresher.isLeaseOwnerToLeaseKeyIndexActive()).thenReturn(true);
+        when(mockLeaderDecider.isLeader(eq(WORKER_ID))).thenReturn(true);
+        when(mockWorkerMetricsDao.getAllWorkerMetricStats()).thenReturn(data.workerMetrics);
+        when(mockLeaseRefresher.listLeases()).thenReturn(leaseList);
+
+        monitorUnderTest.startMonitor();
+        final ArgumentCaptor<Runnable> runnableArgumentCaptor = ArgumentCaptor.forClass(Runnable.class);
+        verify(mockScheduler)
+                .scheduleWithFixedDelay(runnableArgumentCaptor.capture(), anyLong(), anyLong(), any(TimeUnit.class));
+
+        runnableArgumentCaptor.getValue().run();
+
+        verify(mockRunnableCallback, never()).run();
+    }
+
+    @Test
+    public void testAllLeasesUnassignedIsReadyLikeAnEmptyLeaseTable() throws Exception {
+        final Lease unassignedLease = new Lease();
+        unassignedLease.leaseKey("shardId-unassigned");
+        unassignedLease.checkpoint(ExtendedSequenceNumber.TRIM_HORIZON);
+        final List<Lease> leaseList = new ArrayList<>();
+        leaseList.add(unassignedLease);
+
+        when(mockTimeProvider.call()).thenReturn(80 * 1000L);
+        when(mockLeaseRefresher.isLeaseOwnerToLeaseKeyIndexActive()).thenReturn(true);
+        when(mockLeaderDecider.isLeader(eq(WORKER_ID))).thenReturn(true);
+        when(mockWorkerMetricsDao.getAllWorkerMetricStats()).thenReturn(new ArrayList<>());
+        when(mockLeaseRefresher.listLeases()).thenReturn(leaseList);
+
+        monitorUnderTest.startMonitor();
+        final ArgumentCaptor<Runnable> runnableArgumentCaptor = ArgumentCaptor.forClass(Runnable.class);
+        verify(mockScheduler)
+                .scheduleWithFixedDelay(runnableArgumentCaptor.capture(), anyLong(), anyLong(), any(TimeUnit.class));
+
+        runnableArgumentCaptor.getValue().run();
+
+        verify(mockRunnableCallback, times(1)).run();
+    }
+
     @ParameterizedTest
     @ValueSource(longs = {12, 30, 60, 180})
     public void testTriggerStability(final long stabilityDurationInSeconds) throws Exception {

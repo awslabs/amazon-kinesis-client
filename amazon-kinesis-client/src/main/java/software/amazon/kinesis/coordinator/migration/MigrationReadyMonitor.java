@@ -228,7 +228,11 @@ public class MigrationReadyMonitor implements Runnable {
     }
 
     private Set<String> getUniqueLeaseOwnersFromLeaseTable(final List<Lease> leaseList) {
-        return leaseList.stream().map(Lease::leaseOwner).collect(Collectors.toSet());
+        // Leases without an owner (for example, newly created shards) have no worker to check, so skip them.
+        return leaseList.stream()
+                .map(Lease::leaseOwner)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
     }
 
     private Set<String> getWorkersWithActiveWorkerMetricStats(final List<WorkerMetricStats> workerMetricStats) {
