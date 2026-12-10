@@ -669,9 +669,9 @@ public class DynamoDBLeaseRefresher implements LeaseRefresher {
     }
 
     /**
-     * List with the given page size. Package access for integration testing.
+     * List leases, reading full scan pages. Package access for testing.
      *
-     * @param limit number of items to consider at a time - used by integration tests to force paging.
+     * @param limit maximum number of leases to return. Null returns every lease.
      * @param streamIdentifier streamIdentifier for multi-stream mode. Can be null.
      * @return list of leases
      * @throws InvalidStateException if table does not exist
@@ -680,7 +680,7 @@ public class DynamoDBLeaseRefresher implements LeaseRefresher {
      */
     List<Lease> list(Integer limit, StreamIdentifier streamIdentifier)
             throws DependencyException, InvalidStateException, ProvisionedThroughputException {
-        return list(limit, limit, streamIdentifier);
+        return list(null, limit, streamIdentifier);
     }
 
     /**
