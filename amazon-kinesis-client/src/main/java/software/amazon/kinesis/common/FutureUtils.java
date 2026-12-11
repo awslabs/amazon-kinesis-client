@@ -15,12 +15,18 @@
 package software.amazon.kinesis.common;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 public class FutureUtils {
@@ -44,5 +50,33 @@ public class FutureUtils {
             }
             throw e;
         }
+    }
+
+    /**
+     * Applies the function to each key in parallel on the given executor, waits for every call, and returns a
+     * multi-map from each value the function returned to all the keys that produced it. Every call is submitted
+     * before any is joined. The map only has entries for values that occurred. If a call throws, this throws a
+     * {@link CompletionException} once that call is joined, so a function that shouldn't fail the whole call needs
+     * to catch its own exceptions.
+     *
+     * @return each value the function returned, mapped to the keys that produced it, in their original order
+     */
+    public static <K, V> Map<V, List<K>> groupInParallel(
+            final List<K> keys, final Function<K, V> function, final Executor executor) {
+        // Submit every call to the executor, so they all run in parallel.
+        final List<CompletableFuture<V>> futures = new ArrayList<>(keys.size());
+        for (final K key : keys) {
+            futures.add(CompletableFuture.supplyAsync(() -> function.apply(key), executor));
+        }
+
+        // Join each call, and add its key under the value it returned. The future at index i is key i's.
+        final Map<V, List<K>> keysByValue = new HashMap<>();
+        for (int i = 0; i < keys.size(); i++) {
+            keysByValue
+                    .computeIfAbsent(futures.get(i).join(), value -> new ArrayList<>())
+                    .add(keys.get(i));
+        }
+
+        return keysByValue;
     }
 }
