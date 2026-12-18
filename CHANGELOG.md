@@ -6,6 +6,37 @@ For **2.x** release notes, please see [v2.x/CHANGELOG.md](https://github.com/aws
 
 ---
 
+### Release 3.6.0 (December 18, 2026)
+* [#1826](https://github.com/awslabs/amazon-kinesis-client/pull/1826) Create rolling deployment system for lease assignment algorithm changes
+    * Fleet segmenting lets you change the LeaseAssignmentStrategy with a rolling deployment, without the new strategy taking over the whole fleet as soon as one updated worker becomes leader.
+    * While the fleet runs two versions, it is split into two segments, each with its own leader. Each leader assigns leases only within its own segment, so leases don't move between old and new workers. Once every worker runs the new version, the fleet is one segment again. If the deployment is rolled back, the old segment keeps the fleet.
+    * How to use it (two separate deployments):
+        1. Set enableFleetSegmentingForLeaseAssignment to true on every worker.
+        2. In a later deployment, change the LeaseAssignmentStrategy.
+    * Enabling the flag and changing the strategy in the same deployment does not segment the fleet.
+    * New configuration property (in LeaseManagementConfig):
+        * enableFleetSegmentingForLeaseAssignment - Defaults to false. When false, KCL behaves as before.
+    * Important - IAM permissions: fleet segmenting needs dynamodb:ConditionCheckItem on the table that holds the leader lock (the lease table, or the coordinator state table on the multi-table setup).
+    * Single-table migration: do not change the LeaseAssignmentStrategy during a migration. Fleet segmenting stays off while the migration is PENDING, and on workers with migrateAllEntitiesToLeaseTable set to true until it is COMPLETE. If a rollback leaves the migration unable to reach PENDING, delete the LeaderVersion and DeployingLeaderVersion items from the lease table.
+* [#1862](https://github.com/awslabs/amazon-kinesis-client/pull/1862) Add metrics for fleet segmenting
+    * New metrics: NumWorkersOnPrimaryVersion, NumWorkersOnDeployingVersion, NumOfLeaseReassignmentsPrimaryVersion, NumOfLeaseReassignmentsDeployingVersion, DeployingLeaderRunsSkipped, PrimaryLeaderRuns and DeployingLeaderRuns.
+* [#1884](https://github.com/awslabs/amazon-kinesis-client/pull/1884) Ignore unassigned leases in MigrationReadyMonitor readiness check
+    * During a 2.x to 3.x migration, a lease with no owner no longer fails the readiness check, so streams that keep creating shards can switch to CLIENT_VERSION_3X_WITH_ROLLBACK.
+* [#1881](https://github.com/awslabs/amazon-kinesis-client/pull/1881) Read a small page when checking whether the lease table is empty
+    * Reduces DynamoDB reads for the empty-table check.
+* [#1880](https://github.com/awslabs/amazon-kinesis-client/pull/1880) Share one lease table scan across the shard sync paths
+* [#1879](https://github.com/awslabs/amazon-kinesis-client/pull/1879) Give child shard leases to the parent lease's owner at shard end
+* [#1858](https://github.com/awslabs/amazon-kinesis-client/pull/1858) Bound coordinator-state reads and change logging to DEBUG
+* [#1857](https://github.com/awslabs/amazon-kinesis-client/pull/1857) Fix MetricsScope leak in PrefetchRecordsPublisher
+* [#1856](https://github.com/awslabs/amazon-kinesis-client/pull/1856) Use the held lease's checkpoint in InitializeTask
+* [#1855](https://github.com/awslabs/amazon-kinesis-client/pull/1855) Clear LeaseAssignmentManager state when leadership is lost
+* [#1854](https://github.com/awslabs/amazon-kinesis-client/pull/1854) Add the sizes of the Scheduler's stream and shard maps to debug log
+* [#1853](https://github.com/awslabs/amazon-kinesis-client/pull/1853) Respect maxLeasesForWorker in lease count-based expired lease assignment
+* [#1860](https://github.com/awslabs/amazon-kinesis-client/pull/1860) Renaming variables that were created as part of introducing fleet segmenting
+* [#1844](https://github.com/awslabs/amazon-kinesis-client/pull/1844) Fix deaggregation error logging on Java 17
+* [#1877](https://github.com/awslabs/amazon-kinesis-client/pull/1877) Bump awssdk.version from 2.41.21 to 2.59.16
+* [#1843](https://github.com/awslabs/amazon-kinesis-client/pull/1843) Bump com.google.guava:guava from 32.1.1-jre to 33.7.1-jre in /amazon-kinesis-client
+
 ### Release 3.5.4 (October 30, 2026)
 * [#1822](https://github.com/awslabs/amazon-kinesis-client/pull/1822) Retry records delivery in shardConsumer
 * [#1828](https://github.com/awslabs/amazon-kinesis-client/pull/1828) Resolve shard hash key range from the lease via ShardInfo instead of ListShards
