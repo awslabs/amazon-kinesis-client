@@ -46,6 +46,11 @@ import software.amazon.awssdk.services.cloudwatch.model.StandardUnit;
 import software.amazon.kinesis.annotations.KinesisClientInternalApi;
 import software.amazon.kinesis.common.StreamIdentifier;
 import software.amazon.kinesis.coordinator.LeaderDecider;
+import software.amazon.kinesis.coordinator.assignment.helpers.InactiveLeasesHelper;
+import software.amazon.kinesis.coordinator.assignment.helpers.LeaseOwnershipView;
+import software.amazon.kinesis.coordinator.assignment.helpers.LeaseTableScanView;
+import software.amazon.kinesis.coordinator.assignment.helpers.ShardEndLeaseDeletionHelper;
+import software.amazon.kinesis.coordinator.assignment.helpers.ShardEndLeaseEvictionHelper;
 import software.amazon.kinesis.coordinator.streamInfo.StreamIdCacheManager;
 import software.amazon.kinesis.coordinator.streamInfo.StreamInfo;
 import software.amazon.kinesis.leases.Lease;
@@ -117,6 +122,8 @@ public final class LeaseAssignmentManager {
     private final StreamIdCacheManager streamIdCacheManager;
     private final LAMDataManager lamDataManager;
     private final FleetSegmentingHandler segmentingHandler;
+    /** Queues the SHARD_END leases for deletion, and remembers which it queued in this leadership term. */
+    private final ShardEndLeaseDeletionHelper shardEndLeaseDeletionHelper;
 
     /**
      * Lease snapshot class to reduce memory usage by only containing attributes
@@ -245,23 +252,38 @@ public final class LeaseAssignmentManager {
                 publishWorkersPerVersionMetrics(metricsScope, inMemoryStorageView);
             }
 
-            final LeaseAssignmentDecider leaseAssignmentDecider = getLeaseAssignmentDecider(inMemoryStorageView);
-
             updateLeasesLastCounterIncrementNanosAndLeaseShutdownTimeout(
                     inMemoryStorageView.getLeaseList(), inMemoryStorageView.getLeaseTableScanTime());
 
-            // This does not include the leases from the worker that has expired (based on WorkerMetricStats's
-            // lastUpdateTime)
-            // but the lease is not expired (based on the leaseCounter on lease).
-            // If a worker has died, the lease will be expired and assigned in next iteration.
-            final List<Lease> expiredOrUnAssignedLeases = inMemoryStorageView.getLeaseList().stream()
-                    .filter(lease -> lease.isExpired(
-                                    TimeUnit.MILLISECONDS.toNanos(leaseDurationMillis),
-                                    inMemoryStorageView.getLeaseTableScanTime())
-                            || Objects.isNull(lease.actualOwner()))
-                    // marking them for direct reassignment.
-                    .map(l -> l.isExpiredOrUnassigned(true))
-                    .collect(Collectors.toList());
+            // Classify the leases nobody is actively processing, and sort the ones to assign into assignment order.
+            // This comes after updateLeasesLastCounterIncrementNanosAndLeaseShutdownTimeout, because whether a lease
+            // is expired depends on the lastCounterIncrementNanos it sets. Sorting can come before the evictions
+            // below: they only change the owner and leaseCounter of SHARD_END leases, never a checkpoint, so they
+            // don't change which leases are expired or unassigned, or which of those are ready.
+            final InactiveLeasesHelper inactiveLeasesHelper =
+                    new InactiveLeasesHelper(inMemoryStorageView).classify().sort();
+            final List<Lease> shardEndLeases = inactiveLeasesHelper.getShardEndLeases();
+            final List<Lease> expiredOrUnAssignedLeases = inactiveLeasesHelper.getExpiredOrUnassignedLeases();
+
+            // Evict the owned SHARD_END leases before building the decider, so the per-worker counts it sees include
+            // the slots that were actually freed (VarianceBasedLeaseAssignmentDecider reads worker capacity in its
+            // constructor). Throws (ending this run before any assignment) if too many evictions fail. The helper is
+            // created for this run because it works on this run's in-memory view; it keeps nothing between runs.
+            // This isn't limited to the primary version Leader, unlike assigning expired or unassigned leases: during
+            // an
+            // algorithm-migration deployment the DeployingLeader evicts too, so the change takes effect as soon as a
+            // leader running it is elected. Two leaders evicting at once is safe. evictLease is conditional on the
+            // lease's owner, so a lease the other leader already evicted fails the condition and is left alone, and
+            // eviction leaves a lease unowned without giving it to another worker, so it never moves leases between
+            // the two versions' workers. The primary then assigns the freed leases' ready children.
+            new ShardEndLeaseEvictionHelper(leaseRefresher, LEASE_ASSIGNMENT_CALL_THREAD_POOL, inMemoryStorageView)
+                    .parallelyEvictOwnedShardEndLeases(
+                            shardEndLeases.stream()
+                                    .filter(lease -> nonNull(lease.actualOwner()))
+                                    .collect(Collectors.toList()),
+                            metricsScope);
+
+            final LeaseAssignmentDecider leaseAssignmentDecider = getLeaseAssignmentDecider(inMemoryStorageView);
 
             log.info("Total expiredOrUnassignedLeases count : {}", expiredOrUnAssignedLeases.size());
             metricsScope.addData(
@@ -323,6 +345,11 @@ public final class LeaseAssignmentManager {
             }
 
             parallelyAssignLeases(inMemoryStorageView, metricsScope);
+            // Queue every SHARD_END lease for deletion in this worker's LeaseCleanupManager. A lease is usually also
+            // queued by the ShutdownTask of the worker that finished its shard, so the same lease can be cleaned up by
+            // more than one LeaseCleanupManager. That's harmless; see ShardEndLeaseDeletionHelper. Like eviction, this
+            // runs on both leaders during an algorithm-migration deployment, so each lease is queued by both.
+            shardEndLeaseDeletionHelper.queueShardEndLeasesForDeletionIfNeeded(shardEndLeases, metricsScope);
             printPerWorkerLeases(inMemoryStorageView);
             success = true;
             noOfContinuousFailedAttempts = 0;
@@ -540,6 +567,7 @@ public final class LeaseAssignmentManager {
      */
     private void clearLeaderState() {
         prevRunLeasesState.clear();
+        shardEndLeaseDeletionHelper.clearQueuedLeaseKeys();
         noOfContinuousFailedAttempts = 0;
     }
 
@@ -569,7 +597,7 @@ public final class LeaseAssignmentManager {
      * This class supports queries (e.g., leases assigned to worker or total throughout assigned to worker).
      */
     @Getter
-    class InMemoryStorageView {
+    class InMemoryStorageView implements LeaseTableScanView, LeaseOwnershipView {
 
         // This is in-memory view of the workerToLeaseMapping, this is updated in-memory before actual
         // changes to storage.
@@ -644,6 +672,11 @@ public final class LeaseAssignmentManager {
          */
         private List<WorkerMetricStats> leaseTakingCandidates = Collections.emptyList();
 
+        @Override
+        public long getLeaseDurationMillis() {
+            return leaseDurationMillis;
+        }
+
         /**
          * Update {@ref inMemoryWorkerToLeasesMapping} with the change in ownership and update newLeaseAssignmentMap
          *
@@ -651,15 +684,24 @@ public final class LeaseAssignmentManager {
          * @param newOwner new owner of the lease
          */
         public void performLeaseAssignment(final Lease lease, final String newOwner) {
+            removeLeaseFromOwner(lease);
+            addLeaseToOwner(lease, newOwner);
+            leaseToNewAssignedWorkerMap.put(lease, newOwner);
+        }
+
+        /** Removes a lease, and its throughput, from the worker it's counted under (its actualOwner). */
+        @Override
+        public void removeLeaseFromOwner(final Lease lease) {
             final String existingOwner = lease.actualOwner();
             workerToLeasesMap.get(existingOwner).remove(lease);
-            workerToLeasesMap
-                    .computeIfAbsent(newOwner, owner -> new HashSet<>())
-                    .add(lease);
-            updateWorkerThroughput(newOwner, lease.throughputKBps());
-            // Remove the same lease throughput from oldOwner
             updateWorkerThroughput(existingOwner, -lease.throughputKBps());
-            leaseToNewAssignedWorkerMap.put(lease, newOwner);
+        }
+
+        /** Adds a lease, and its throughput, to the given worker (null for unowned). */
+        @Override
+        public void addLeaseToOwner(final Lease lease, final String owner) {
+            workerToLeasesMap.computeIfAbsent(owner, worker -> new HashSet<>()).add(lease);
+            updateWorkerThroughput(owner, lease.throughputKBps());
         }
 
         /**
