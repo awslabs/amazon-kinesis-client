@@ -31,8 +31,6 @@ import software.amazon.kinesis.annotations.KinesisClientInternalApi;
 import software.amazon.kinesis.leases.Lease;
 import software.amazon.kinesis.worker.metricstats.WorkerMetricStats;
 
-import static java.util.Objects.nonNull;
-
 /**
  * A lease assignment decider that distributes leases based on lease count balancing.
  * This implementation ensures fair distribution of leases across workers by:
@@ -66,7 +64,8 @@ public final class LeaseCountBasedLeaseAssignmentDecider implements LeaseAssignm
 
         expiredOrUnAssignedLeases.sort(Comparator.comparingLong(Lease::lastCounterIncrementNanos));
 
-        final Map<String, Integer> leaseCountPerActiveWorker = getActiveWorkerLeaseCounts();
+        final long currentTimeMillis = TimeUnit.NANOSECONDS.toMillis(nanoTimeProvider.get());
+        final List<WorkerLeaseCount> sortedWorkers = getSortedWorkerLeaseCounts(currentTimeMillis);
 
         // Only the current leader should be assigning unassigned leases. In this case, the totalLeases will be
         // all the leases regardless of each lease's owner.
@@ -79,35 +78,22 @@ public final class LeaseCountBasedLeaseAssignmentDecider implements LeaseAssignm
                 inMemoryStorageView.getAssignableWorkers().size(),
                 target);
 
-        final List<String> workerQueue = leaseCountPerActiveWorker.entrySet().stream()
-                .sorted(Map.Entry.comparingByValue())
-                .map(Map.Entry::getKey)
-                .collect(Collectors.toList());
-
         final Set<Lease> assignedLeases = new HashSet<>();
         int workerIndex = 0;
 
         for (final Lease lease : expiredOrUnAssignedLeases) {
-            if (workerIndex >= workerQueue.size()) {
-                break;
-            }
-
-            final String workerToAssign = workerQueue.get(workerIndex);
-            // Target is capped by maxLeasesForWorker, so a worker at the max is never assigned another lease.
-            // Workers are sorted ascending by lease count and filled in order, so if this not-yet-assigned
-            // worker is already at or above target, all remaining workers are too.
-            if (leaseCountPerActiveWorker.get(workerToAssign) >= target) {
-                break;
-            }
-            assignLease(lease, workerToAssign);
-            assignedLeases.add(lease);
-
-            final int newCount = leaseCountPerActiveWorker.get(workerToAssign) + 1;
-            leaseCountPerActiveWorker.put(workerToAssign, newCount);
-
-            if (newCount >= target) {
+            // A worker below target may still be at capacity until it finishes checkpointing.
+            while (workerIndex < sortedWorkers.size()
+                    && !sortedWorkers.get(workerIndex).canReceive(target)) {
                 workerIndex++;
             }
+            if (workerIndex >= sortedWorkers.size()) {
+                break;
+            }
+            final WorkerLeaseCount worker = sortedWorkers.get(workerIndex);
+            assignLease(lease, worker.workerId);
+            assignedLeases.add(lease);
+            worker.projected++;
         }
 
         expiredOrUnAssignedLeases.removeAll(assignedLeases);
@@ -122,7 +108,8 @@ public final class LeaseCountBasedLeaseAssignmentDecider implements LeaseAssignm
         if (inMemoryStorageView.getAssignableWorkers().isEmpty()) {
             return;
         }
-        final Map<String, Integer> leaseCountPerActiveWorker = getActiveWorkerLeaseCounts();
+        final long currentTimeMillis = TimeUnit.NANOSECONDS.toMillis(nanoTimeProvider.get());
+        final List<WorkerLeaseCount> sortedWorkers = getSortedWorkerLeaseCounts(currentTimeMillis);
 
         // The target comes from the leases this leader is responsible for (getAssignableLeaseCount). For the current
         // Leader, and with segmenting off, that is every lease in the table, including unassigned leases and leases on
@@ -130,25 +117,21 @@ public final class LeaseCountBasedLeaseAssignmentDecider implements LeaseAssignm
         // For example, with 3 workers on the primary version holding 150 leases and 2 workers on the deploying
         // version holding 50, the DeployingLeader balances its 2 workers towards 25 leases each.
         final int totalLeases = (int) inMemoryStorageView.getAssignableLeaseCount();
-        final Map<String, List<Lease>> availableLeasesByWorker = computeAvailableLeases();
+        final Map<String, List<Lease>> availableLeasesByWorker = computeAvailableLeases(currentTimeMillis);
         final int target = calculateTargetLeaseCount(totalLeases);
-
-        final List<Map.Entry<String, Integer>> sortedWorkers = leaseCountPerActiveWorker.entrySet().stream()
-                .sorted(Map.Entry.comparingByValue())
-                .collect(Collectors.toList());
 
         // Two pointers: left (underloaded) and right (overloaded)
         int left = 0;
         int right = sortedWorkers.size() - 1;
 
         while (left < right) {
-            final Map.Entry<String, Integer> underloaded = sortedWorkers.get(left);
-            final Map.Entry<String, Integer> overloaded = sortedWorkers.get(right);
+            final WorkerLeaseCount underloaded = sortedWorkers.get(left);
+            final WorkerLeaseCount overloaded = sortedWorkers.get(right);
 
-            final int needed = target - underloaded.getValue();
-            final int excess = overloaded.getValue() - target;
+            final int needed = target - underloaded.projected;
+            final int excess = overloaded.projected - target;
 
-            if (needed <= 0 || (needed == 1 && excess <= 0)) {
+            if (!underloaded.canReceive(target) || (needed == 1 && excess <= 0)) {
                 left++;
                 continue;
             }
@@ -159,14 +142,14 @@ public final class LeaseCountBasedLeaseAssignmentDecider implements LeaseAssignm
             }
 
             // Find available lease from overloaded worker. These are leases not pending handoffs
-            final List<Lease> availableLeases = availableLeasesByWorker.get(overloaded.getKey());
+            final List<Lease> availableLeases = availableLeasesByWorker.get(overloaded.workerId);
             final Lease leaseToSteal =
                     (availableLeases != null && !availableLeases.isEmpty()) ? availableLeases.remove(0) : null;
 
             if (leaseToSteal != null) {
-                assignLease(leaseToSteal, underloaded.getKey());
-                underloaded.setValue(underloaded.getValue() + 1);
-                overloaded.setValue(overloaded.getValue() - 1);
+                assignLease(leaseToSteal, underloaded.workerId);
+                underloaded.projected++;
+                overloaded.projected--;
             } else {
                 right--;
             }
@@ -208,33 +191,47 @@ public final class LeaseCountBasedLeaseAssignmentDecider implements LeaseAssignm
         return target;
     }
 
-    /**
-     * Computes lease counts using the in-memory worker-to-leases mapping.
-     * This reflects real-time assignments made during the current run.
-     *
-     * @return map of worker ID to estimated lease count after pending transfers
-     */
-    private Map<String, Integer> getActiveWorkerLeaseCounts() {
-        final Map<String, Integer> estimatedCounts = new HashMap<>();
-        final Set<String> assignableWorkerIds = inMemoryStorageView.getAssignableWorkers().stream()
-                .map(WorkerMetricStats::getWorkerId)
-                .collect(Collectors.toSet());
+    @RequiredArgsConstructor
+    private class WorkerLeaseCount {
+        private final String workerId;
+        private int projected;
+        private int pendingOutgoing;
 
-        // Count leases by actual owner, only for active workers
+        boolean canReceive(final int target) {
+            return projected < target && projected + pendingOutgoing < maxLeasesForWorker;
+        }
+    }
+
+    /**
+     * Balance by the count after handoff, but keep the sender's slot occupied until it finishes checkpointing.
+     */
+    private List<WorkerLeaseCount> getSortedWorkerLeaseCounts(final long currentTimeMillis) {
+        final Map<String, WorkerLeaseCount> counts = new HashMap<>();
+        for (final WorkerMetricStats worker : inMemoryStorageView.getAssignableWorkers()) {
+            counts.put(worker.getWorkerId(), new WorkerLeaseCount(worker.getWorkerId()));
+        }
+
+        // The map includes assignments made earlier in this run. Pending handoffs are keyed by checkpoint owner.
         for (final Map.Entry<String, Set<Lease>> entry :
                 inMemoryStorageView.getWorkerToLeasesMap().entrySet()) {
-            final String workerId = entry.getKey();
-            if (nonNull(workerId) && assignableWorkerIds.contains(workerId)) {
-                estimatedCounts.put(workerId, entry.getValue().size());
+            final WorkerLeaseCount owner = counts.get(entry.getKey());
+            for (final Lease lease : entry.getValue()) {
+                if (lease.blockedOnPendingCheckpoint(currentTimeMillis)) {
+                    if (owner != null) {
+                        owner.pendingOutgoing++;
+                    }
+                    final WorkerLeaseCount receiver = counts.get(lease.leaseOwner());
+                    if (receiver != null) {
+                        receiver.projected++;
+                    }
+                } else if (owner != null) {
+                    owner.projected++;
+                }
             }
         }
-
-        // Ensure all active workers are represented
-        for (final String workerId : assignableWorkerIds) {
-            estimatedCounts.putIfAbsent(workerId, 0);
-        }
-
-        return estimatedCounts;
+        return counts.values().stream()
+                .sorted(Comparator.comparingInt(worker -> worker.projected))
+                .collect(Collectors.toList());
     }
 
     /**
@@ -243,14 +240,13 @@ public final class LeaseCountBasedLeaseAssignmentDecider implements LeaseAssignm
      *
      * @return map of worker ID to list of available leases
      */
-    private Map<String, List<Lease>> computeAvailableLeases() {
+    private Map<String, List<Lease>> computeAvailableLeases(final long currentTimeMillis) {
         final Map<String, List<Lease>> availableLeases = new HashMap<>();
         // Workers on the other version are excluded; see LeaseAssignmentManager.InMemoryStorageView
         // leaseTakingCandidates.
         final Set<String> workersWithAvailableLeases = inMemoryStorageView.getLeaseTakingCandidates().stream()
                 .map(WorkerMetricStats::getWorkerId)
                 .collect(Collectors.toSet());
-        final long currentTimeMillis = TimeUnit.NANOSECONDS.toMillis(nanoTimeProvider.get());
 
         for (final Map.Entry<String, Set<Lease>> entry :
                 inMemoryStorageView.getWorkerToLeasesMap().entrySet()) {
