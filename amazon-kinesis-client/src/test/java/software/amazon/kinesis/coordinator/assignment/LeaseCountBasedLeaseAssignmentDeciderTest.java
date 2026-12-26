@@ -276,6 +276,37 @@ class LeaseCountBasedLeaseAssignmentDeciderTest {
     }
 
     @Test
+    void assignExpiredOrUnassignedLeases_pendingHandoffCountsTowardsReceiverLimit() {
+        // Only the third worker has room while two leases are moving from sender to receiver.
+        Map<String, Set<Lease>> leases = workersWithLeaseCounts("sender", 0, "receiver", 0, "other", 1);
+        leases.get("sender").add(createLeaseWithHandoff("pending1", "receiver", "sender", 100L));
+        leases.get("sender").add(createLeaseWithHandoff("pending2", "receiver", "sender", 200L));
+        List<Lease> unassigned = createUnassignedLeases(1);
+        Lease newLease = unassigned.get(0);
+        stubStorageView(leases, unassigned);
+
+        new LeaseCountBasedLeaseAssignmentDecider(inMemoryStorageView, 2, nanoTimeProvider)
+                .assignExpiredOrUnassignedLeases(unassigned);
+
+        verify(inMemoryStorageView).performLeaseAssignment(newLease, "other");
+        verify(inMemoryStorageView, never()).performLeaseAssignment(any(), eq("sender"));
+        verify(inMemoryStorageView, never()).performLeaseAssignment(any(), eq("receiver"));
+        assertTrue(unassigned.isEmpty());
+    }
+
+    @Test
+    void balanceWorkerVariance_pendingHandoffAlreadyBalancesWorkers() {
+        // The handoff changes the distribution from 3, 1, 1 to 2, 2, 1. No further transfer is needed.
+        Map<String, Set<Lease>> leases = workersWithLeaseCounts("sender", 2, "receiver", 1, "other", 1);
+        leases.get("sender").add(createLeaseWithHandoff("pending", "receiver", "sender", 200L));
+        stubStorageView(leases);
+
+        decider.balanceWorkerVariance();
+
+        verify(inMemoryStorageView, never()).performLeaseAssignment(any(), any());
+    }
+
+    @Test
     void balanceWorkerVariance_hasPendingHandoffLeases_avoidsStealingHandoffLeases() {
         // Setup - worker1 has 1 normal lease and 1 handoff lease, worker2 has 0
         Lease normalLease = createLease("lease1", "worker1", 100L);

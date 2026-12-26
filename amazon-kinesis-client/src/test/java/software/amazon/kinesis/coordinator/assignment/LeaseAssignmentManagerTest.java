@@ -70,6 +70,7 @@ import static java.util.Objects.nonNull;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -2046,6 +2047,43 @@ class LeaseAssignmentManagerTest {
                 leaseRefresher.listLeases().stream().collect(Collectors.toMap(Lease::leaseKey, Lease::leaseOwner));
         // Lease-count decider picks Yield worker (fewer leases) despite higher CPU
         assertEquals(TEST_YIELD_WORKER_ID, leaseAssignments.get("newLease"));
+    }
+
+    @Test
+    void performAssignment_leaseCountReservesPendingHandoffOnReceiver() throws Exception {
+        gracefulLeaseHandoffConfig = LeaseManagementConfig.GracefulLeaseHandoffConfig.builder()
+                .isGracefulLeaseHandoffEnabled(true)
+                .build();
+        createLeaseAssignmentManagerWithStrategy(
+                getWorkerUtilizationAwareAssignmentConfig(Double.MAX_VALUE, 20),
+                10000L,
+                () -> TimeUnit.SECONDS.toNanos(1),
+                2,
+                LeaseAssignmentStrategy.LEASE_COUNT_BASED);
+        workerMetricsDAO.updateMetrics(createDummyYieldWorkerMetrics(TEST_YIELD_WORKER_ID));
+        workerMetricsDAO.updateMetrics(createDummyTakeWorkerMetrics(TEST_TAKE_WORKER_ID));
+        final Lease pending = createDummyLease("pending", TEST_YIELD_WORKER_ID);
+        populateLeasesInLeaseTable(
+                createDummyLease("first", TEST_YIELD_WORKER_ID),
+                createDummyLease("second", TEST_TAKE_WORKER_ID),
+                pending,
+                createDummyUnAssignedLease("newLease"));
+        assertTrue(leaseRefresher.initiateGracefulLeaseHandoff(pending, TEST_TAKE_WORKER_ID));
+
+        leaseAssignmentManagerRunnable.run();
+
+        // The sender still holds two leases and the receiver has its second slot reserved.
+        assertNull(leaseRefresher.getLease("newLease").leaseOwner());
+        final Lease handoff = leaseRefresher.getLease("pending");
+        assertEquals(TEST_YIELD_WORKER_ID, handoff.checkpointOwner());
+        assertEquals(TEST_TAKE_WORKER_ID, handoff.leaseOwner());
+
+        // Finishing the checkpoint frees the sender's slot on the next assignment run.
+        assertTrue(leaseRefresher.evictLease(handoff));
+        leaseAssignmentManagerRunnable.run();
+
+        assertEquals(TEST_YIELD_WORKER_ID, leaseRefresher.getLease("newLease").leaseOwner());
+        assertEquals(TEST_TAKE_WORKER_ID, leaseRefresher.getLease("pending").actualOwner());
     }
 
     // --- Migration: LAM balances to 3.4 workers (legacy-only metrics without entityType) ---
