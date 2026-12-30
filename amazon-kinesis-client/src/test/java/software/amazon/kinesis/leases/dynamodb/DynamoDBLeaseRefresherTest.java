@@ -3,6 +3,9 @@ package software.amazon.kinesis.leases.dynamodb;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -16,14 +19,21 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import software.amazon.awssdk.services.dynamodb.DynamoDbAsyncClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
+import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
+import software.amazon.awssdk.services.dynamodb.model.CreateTableResponse;
 import software.amazon.awssdk.services.dynamodb.model.DeleteTableRequest;
 import software.amazon.awssdk.services.dynamodb.model.DescribeTableRequest;
 import software.amazon.awssdk.services.dynamodb.model.DescribeTableResponse;
+import software.amazon.awssdk.services.dynamodb.model.GlobalSecondaryIndex;
 import software.amazon.awssdk.services.dynamodb.model.GlobalSecondaryIndexDescription;
 import software.amazon.awssdk.services.dynamodb.model.IndexStatus;
+import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
+import software.amazon.awssdk.services.dynamodb.model.ProjectionType;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.ResourceInUseException;
 import software.amazon.awssdk.services.dynamodb.model.ResourceNotFoundException;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
@@ -31,9 +41,11 @@ import software.amazon.awssdk.services.dynamodb.model.TableDescription;
 import software.amazon.awssdk.services.dynamodb.model.TableStatus;
 import software.amazon.awssdk.services.dynamodb.model.UpdateContinuousBackupsRequest;
 import software.amazon.awssdk.services.dynamodb.model.UpdateContinuousBackupsResponse;
+import software.amazon.awssdk.services.dynamodb.model.UpdateTableRequest;
 import software.amazon.kinesis.common.DdbTableConfig;
 import software.amazon.kinesis.leases.Lease;
 import software.amazon.kinesis.leases.LeaseRefresher;
+import software.amazon.kinesis.leases.LeaseSerializer;
 import software.amazon.kinesis.leases.exceptions.DependencyException;
 import software.amazon.kinesis.leases.exceptions.InvalidStateException;
 import software.amazon.kinesis.leases.exceptions.ProvisionedThroughputException;
@@ -46,6 +58,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Matchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -110,7 +123,7 @@ class DynamoDBLeaseRefresherTest {
     @Test
     void createWorkerIdToLeaseKeyIndexIfNotExists_sanity() throws DependencyException, ProvisionedThroughputException {
         DynamoDBLeaseRefresher leaseRefresher = createLeaseRefresher(new DdbTableConfig(), dynamoDbAsyncClient);
-        setupTable(leaseRefresher);
+        setupTableWithoutLeaseKeyIndex();
 
         assertFalse(leaseRefresher.isLeaseOwnerToLeaseKeyIndexActive());
 
@@ -144,7 +157,7 @@ class DynamoDBLeaseRefresherTest {
     void waitUntilLeaseOwnerToLeaseKeyIndexExists_noTransitionToActive_assertFalse()
             throws DependencyException, ProvisionedThroughputException {
         DynamoDBLeaseRefresher leaseRefresher = createLeaseRefresher(new DdbTableConfig(), dynamoDbAsyncClient);
-        setupTable(leaseRefresher);
+        setupTableWithoutLeaseKeyIndex();
 
         dynamoDbAsyncClient.deleteTable(
                 DeleteTableRequest.builder().tableName(TEST_LEASE_TABLE).build());
@@ -958,6 +971,10 @@ class DynamoDBLeaseRefresherTest {
         refresher.waitUntilLeaseTableExists(1, 100);
     }
 
+    private void setupTableWithoutLeaseKeyIndex() throws ProvisionedThroughputException, DependencyException {
+        setupTable(createLeaseRefresher(new DdbTableConfig(), dynamoDbAsyncClient, serializerWithoutIndex()));
+    }
+
     private void setupTableWithLeaseKeyIndex(final LeaseRefresher refresher)
             throws ProvisionedThroughputException, DependencyException {
         refresher.createLeaseTableIfNotExists();
@@ -1334,5 +1351,133 @@ class DynamoDBLeaseRefresherTest {
 
         assertEquals(2, result.size());
         verify(mockDdbClient, times(2)).scan(any(ScanRequest.class));
+    }
+
+    @Test
+    void createLeaseTableIfNotExists_onDemand_createTableIncludesIndex() throws Exception {
+        final CreateTableRequest request = captureCreateTableRequest(
+                createOnDemandTableConfig(),
+                new DynamoDBLeaseSerializer(),
+                LeaseRefresher::createLeaseTableIfNotExists);
+
+        final GlobalSecondaryIndex index = request.globalSecondaryIndexes().get(0);
+        assertEquals(LEASE_OWNER_TO_LEASE_KEY_INDEX_NAME, index.indexName());
+        assertEquals(ProjectionType.KEYS_ONLY, index.projection().projectionType());
+        assertEquals(
+                new ArrayList<>(new DynamoDBLeaseSerializer().getWorkerIdToLeaseKeyIndexKeySchema()),
+                index.keySchema());
+        assertEquals(
+                new HashSet<>(new DynamoDBLeaseSerializer().getWorkerIdToLeaseKeyIndexAttributeDefinitions()),
+                new HashSet<>(request.attributeDefinitions()));
+        assertEquals(2, request.attributeDefinitions().size());
+        assertNull(index.provisionedThroughput());
+    }
+
+    @Test
+    void createLeaseTableIfNotExists_provisioned_indexCopiesTableThroughput() throws Exception {
+        final CreateTableRequest request = captureCreateTableRequest(
+                createProvisionedTableConfig(),
+                new DynamoDBLeaseSerializer(),
+                LeaseRefresher::createLeaseTableIfNotExists);
+
+        final GlobalSecondaryIndex index = request.globalSecondaryIndexes().get(0);
+        assertEquals(100L, index.provisionedThroughput().readCapacityUnits());
+        assertEquals(200L, index.provisionedThroughput().writeCapacityUnits());
+    }
+
+    @Test
+    void createLeaseTableIfNotExistsOverloadedMethod_indexUsesOverriddenCapacity() throws Exception {
+        final CreateTableRequest request = captureCreateTableRequest(
+                createOnDemandTableConfig(),
+                new DynamoDBLeaseSerializer(),
+                refresher -> refresher.createLeaseTableIfNotExists(50L, 100L));
+
+        final GlobalSecondaryIndex index = request.globalSecondaryIndexes().get(0);
+        assertEquals(LEASE_OWNER_TO_LEASE_KEY_INDEX_NAME, index.indexName());
+        assertEquals(50L, index.provisionedThroughput().readCapacityUnits());
+        assertEquals(100L, index.provisionedThroughput().writeCapacityUnits());
+    }
+
+    @Test
+    void createLeaseTableIfNotExists_serializerWithoutIndexKeySchema_createTableHasNoIndex() throws Exception {
+        final CreateTableRequest request = captureCreateTableRequest(
+                createOnDemandTableConfig(), serializerWithoutIndex(), LeaseRefresher::createLeaseTableIfNotExists);
+
+        assertFalse(request.hasGlobalSecondaryIndexes());
+        assertEquals(
+                new ArrayList<>(new DynamoDBLeaseSerializer().getAttributeDefinitions()),
+                request.attributeDefinitions());
+    }
+
+    @Test
+    void createLeaseTableIfNotExists_tableAlreadyCreated_returnsFalseWithoutUpdateTable() throws Exception {
+        final DynamoDbAsyncClient mockDdbClient = mock(DynamoDbAsyncClient.class);
+        final DynamoDBLeaseRefresher leaseRefresher = createLeaseRefresher(createOnDemandTableConfig(), mockDdbClient);
+        when(mockDdbClient.describeTable(any(DescribeTableRequest.class)))
+                .thenReturn(failedFuture(ResourceNotFoundException.builder().build()));
+        when(mockDdbClient.createTable(any(CreateTableRequest.class)))
+                .thenReturn(failedFuture(ResourceInUseException.builder().build()));
+
+        assertFalse(leaseRefresher.createLeaseTableIfNotExists());
+        verify(mockDdbClient, never()).updateTable(any(UpdateTableRequest.class));
+    }
+
+    private interface CreateTableCall {
+        boolean create(LeaseRefresher refresher) throws Exception;
+    }
+
+    private CreateTableRequest captureCreateTableRequest(
+            final DdbTableConfig tableConfig, final LeaseSerializer serializer, final CreateTableCall call)
+            throws Exception {
+        final DynamoDbAsyncClient mockDdbClient = mock(DynamoDbAsyncClient.class);
+        final DynamoDBLeaseRefresher leaseRefresher = createLeaseRefresher(tableConfig, mockDdbClient, serializer);
+        when(mockDdbClient.describeTable(any(DescribeTableRequest.class)))
+                .thenReturn(failedFuture(ResourceNotFoundException.builder().build()));
+        when(mockDdbClient.createTable(any(CreateTableRequest.class)))
+                .thenReturn(CompletableFuture.completedFuture(
+                        CreateTableResponse.builder().build()));
+
+        assertTrue(call.create(leaseRefresher));
+
+        final ArgumentCaptor<CreateTableRequest> captor = ArgumentCaptor.forClass(CreateTableRequest.class);
+        verify(mockDdbClient).createTable(captor.capture());
+        return captor.getValue();
+    }
+
+    private static LeaseSerializer serializerWithoutIndex() {
+        return new DynamoDBLeaseSerializer() {
+            @Override
+            public Collection<KeySchemaElement> getWorkerIdToLeaseKeyIndexKeySchema() {
+                return Collections.emptyList();
+            }
+
+            @Override
+            public Collection<AttributeDefinition> getWorkerIdToLeaseKeyIndexAttributeDefinitions() {
+                return Collections.emptyList();
+            }
+        };
+    }
+
+    private DynamoDBLeaseRefresher createLeaseRefresher(
+            final DdbTableConfig ddbTableConfig,
+            final DynamoDbAsyncClient dynamoDbAsyncClient,
+            final LeaseSerializer serializer) {
+        return new DynamoDBLeaseRefresher(
+                TEST_LEASE_TABLE,
+                dynamoDbAsyncClient,
+                serializer,
+                true,
+                NOOP_TABLE_CREATOR_CALLBACK,
+                Duration.ofSeconds(10),
+                ddbTableConfig,
+                false,
+                false,
+                new ArrayList<>());
+    }
+
+    private static <T> CompletableFuture<T> failedFuture(final Throwable throwable) {
+        final CompletableFuture<T> future = new CompletableFuture<>();
+        future.completeExceptionally(throwable);
+        return future;
     }
 }

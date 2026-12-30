@@ -26,6 +26,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import com.google.common.collect.ImmutableMap;
 import lombok.NonNull;
@@ -45,6 +47,7 @@ import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
 import software.amazon.awssdk.services.dynamodb.model.ExpectedAttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.GlobalSecondaryIndex;
 import software.amazon.awssdk.services.dynamodb.model.GlobalSecondaryIndexDescription;
 import software.amazon.awssdk.services.dynamodb.model.GlobalSecondaryIndexUpdate;
 import software.amazon.awssdk.services.dynamodb.model.IndexStatus;
@@ -1431,7 +1434,33 @@ public class DynamoDBLeaseRefresher implements LeaseRefresher {
                     .writeCapacityUnits(tableConfig.writeCapacity())
                     .build());
         }
+        addLeaseOwnerToLeaseKeyIndex(builder, tableConfig);
         return builder;
+    }
+
+    private void addLeaseOwnerToLeaseKeyIndex(
+            final CreateTableRequest.Builder builder, final DdbTableConfig tableConfig) {
+        if (CollectionUtils.isNullOrEmpty(serializer.getWorkerIdToLeaseKeyIndexKeySchema())) {
+            return;
+        }
+        final GlobalSecondaryIndex.Builder index = GlobalSecondaryIndex.builder()
+                .indexName(LEASE_OWNER_TO_LEASE_KEY_INDEX_NAME)
+                .keySchema(serializer.getWorkerIdToLeaseKeyIndexKeySchema())
+                .projection(Projection.builder()
+                        .projectionType(ProjectionType.KEYS_ONLY)
+                        .build());
+        if (!BillingMode.PAY_PER_REQUEST.equals(tableConfig.billingMode())) {
+            index.provisionedThroughput(ProvisionedThroughput.builder()
+                    .readCapacityUnits(tableConfig.readCapacity())
+                    .writeCapacityUnits(tableConfig.writeCapacity())
+                    .build());
+        }
+        builder.attributeDefinitions(Stream.concat(
+                                serializer.getAttributeDefinitions().stream(),
+                                serializer.getWorkerIdToLeaseKeyIndexAttributeDefinitions().stream())
+                        .distinct()
+                        .collect(Collectors.toList()))
+                .globalSecondaryIndexes(index.build());
     }
 
     private AWSExceptionManager createExceptionManager() {
