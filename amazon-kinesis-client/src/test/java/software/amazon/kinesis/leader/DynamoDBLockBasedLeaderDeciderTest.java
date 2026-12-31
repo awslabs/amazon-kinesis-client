@@ -545,6 +545,15 @@ class DynamoDBLockBasedLeaderDeciderTest {
                 java.util.Collections.singletonList(self), java.util.Collections.singletonList(self));
         Thread.sleep(20); // past the 10ms decider heartbeat period, so the key is re-evaluated
 
+        // The flip and the DeployingLeader release complete over a few heartbeats, so poll instead of asserting once.
+        final long deadline = System.currentTimeMillis() + 5_000L;
+        while (System.currentTimeMillis() < deadline
+                && !(decider.isLeader(workerId)
+                        && getLeaderItem().containsKey("ownerName")
+                        && getItem(LeaderLock.DEPLOYING_LEADER_HASH_KEY).isEmpty())) {
+            Thread.sleep(10);
+        }
+
         assertTrue(decider.isLeader(workerId));
         assertEquals(workerId, getLeaderItem().get("ownerName").s());
         assertTrue(getItem(LeaderLock.DEPLOYING_LEADER_HASH_KEY).isEmpty(), "DeployingLeader was not released");
