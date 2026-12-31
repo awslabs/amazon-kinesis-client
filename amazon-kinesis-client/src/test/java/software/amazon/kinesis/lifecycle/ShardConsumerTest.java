@@ -51,6 +51,8 @@ import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
 import software.amazon.kinesis.common.InitialPositionInStreamExtended;
 import software.amazon.kinesis.common.RequestDetails;
+import software.amazon.kinesis.leases.Lease;
+import software.amazon.kinesis.leases.LeaseCoordinator;
 import software.amazon.kinesis.leases.ShardInfo;
 import software.amazon.kinesis.lifecycle.ConsumerStates.ShardConsumerState;
 import software.amazon.kinesis.lifecycle.events.ProcessRecordsInput;
@@ -767,6 +769,82 @@ public class ShardConsumerTest {
         verify(taskExecutionListener, times(1)).afterTaskExecution(shutdownRequestedAwaitTaskInput);
         verify(taskExecutionListener, times(1)).afterTaskExecution(shutdownTaskInput);
         verifyNoMoreInteractions(taskExecutionListener);
+    }
+
+    @Test
+    public void testGracefulShutdownAfterShutdownTaskCompletesNotification() throws Exception {
+        ShardConsumer consumer = shardEndingConsumer();
+        CountDownLatch notified = new CountDownLatch(1);
+        CountDownLatch stopped = new CountDownLatch(1);
+        ShutdownNotification notification = spy(new ShardConsumerShutdownNotification(
+                mock(LeaseCoordinator.class), mock(Lease.class), notified, stopped));
+
+        assertFalse(consumer.shutdownComplete().get());
+        assertFalse(consumer.isShutdown());
+        consumer.gracefulShutdown(notification);
+
+        assertTrue(consumer.shutdownComplete().get());
+        verify(notification).shutdownComplete();
+        assertEquals(0, notified.getCount());
+        assertEquals(0, stopped.getCount());
+    }
+
+    @Test
+    public void testGracefulShutdownOnTerminalConsumerCompletesNotification() throws Exception {
+        ShardConsumer consumer = shardEndingConsumer();
+        assertFalse(consumer.shutdownComplete().get());
+        assertTrue(consumer.shutdownComplete().get());
+
+        consumer.gracefulShutdown(shutdownNotification);
+        consumer.gracefulShutdown(shutdownNotification);
+
+        verify(shutdownNotification).shutdownComplete();
+    }
+
+    @Test
+    public void testNotificationAttachedDuringTerminalTransitionCompletesOnce() throws Exception {
+        ShardConsumer consumer = shardEndingConsumer();
+        assertFalse(consumer.shutdownComplete().get());
+
+        // Hold the terminal pass until the registering thread also observes the terminal state.
+        CountDownLatch terminalPass = new CountDownLatch(1);
+        CyclicBarrier bothReaders = new CyclicBarrier(2);
+        when(shutdownCompleteState.isTerminal()).thenAnswer(invocation -> {
+            terminalPass.countDown();
+            bothReaders.await(5, TimeUnit.SECONDS);
+            return true;
+        });
+
+        CompletableFuture<Boolean> transition = consumer.shutdownComplete();
+        assertTrue(terminalPass.await(5, TimeUnit.SECONDS));
+        consumer.gracefulShutdown(shutdownNotification);
+
+        assertTrue(transition.get(5, TimeUnit.SECONDS));
+        verify(shutdownNotification).shutdownComplete();
+    }
+
+    @Test
+    public void testFailedShardEndWaitsForSuccessfulRetry() throws Exception {
+        ShardConsumer consumer = shardEndingConsumer();
+        when(shutdownState.failureTransition()).thenReturn(shutdownState);
+        when(shutdownTask.call()).thenReturn(new TaskResult(new RuntimeException("retry")), new TaskResult(null));
+        consumer.gracefulShutdown(shutdownNotification);
+
+        assertFalse(consumer.shutdownComplete().get());
+        verify(shutdownNotification, never()).shutdownComplete();
+
+        assertFalse(consumer.shutdownComplete().get());
+        verify(shutdownNotification).shutdownComplete();
+        assertTrue(consumer.shutdownComplete().get());
+        verifyNoMoreInteractions(shutdownNotification);
+    }
+
+    private ShardConsumer shardEndingConsumer() {
+        when(processingState.shutdownTransition(ShutdownReason.SHARD_END)).thenReturn(shutdownState);
+        mockSuccessfulShutdown(null);
+        ShardConsumer consumer = createShardConsumer(executorService, processingState);
+        consumer.markForShutdown(ShutdownReason.SHARD_END);
+        return consumer;
     }
 
     @Test
